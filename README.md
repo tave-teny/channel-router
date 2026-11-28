@@ -139,6 +139,24 @@ cargo build --release
 The binaries are `target/release/channel-router` (the app) and
 `target/release/channel-router-cli`.
 
+## Code signing policy
+
+Release files are not code-signed yet, so Windows and macOS warn when you first run
+them. We plan to apply for free signing for open-source projects once the project has
+releases in use; this section will name the signing service when that is in place.
+
+- Release binaries are built from this repository by GitHub Actions, from the tagged
+  commit. Nothing is added to them by hand.
+- Committers, reviewers and release approvers:
+  [tave-teny](https://github.com/tave-teny)
+
+### Privacy
+
+This program will not transfer any information to other networked systems unless
+specifically requested by the user or the person installing or operating it. The
+Windows installer contacts VB-Audio's download server only if you choose to install
+VB-CABLE.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
