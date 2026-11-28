@@ -1,0 +1,208 @@
+# Setup guide
+
+This guide takes you from nothing installed to a browser app receiving your
+instrument on channel 1 and your computer's audio on channel 2.
+
+- [How it fits together](#how-it-fits-together)
+- [Windows](#windows)
+- [macOS](#macos)
+- [Finding the right channels](#finding-the-right-channels)
+- [Troubleshooting](#troubleshooting)
+- [Uninstall](#uninstall)
+
+## How it fits together
+
+Three pieces are involved:
+
+1. **Your audio interface**, with its loopback feature on. Loopback makes the
+   interface send the computer's audio back to the computer as extra input channels.
+2. **A virtual audio cable.** It is a pretend device with two ends: what is played
+   into one end can be recorded from the other. You install it once.
+3. **Channel Router.** It listens to all channels of the interface, picks the ones
+   you choose and plays them into the virtual cable.
+
+The browser records from the other end of the virtual cable. It sees an ordinary
+2-channel device, which is all a browser can handle.
+
+Channel Router must be running, and routing, whenever the browser app needs the
+audio.
+
+## Windows
+
+### 1. Install VB-CABLE
+
+1. Download the driver pack from <https://vb-audio.com/Cable/>.
+2. Extract **all** files from the zip.
+3. Right-click `VBCABLE_Setup_x64.exe` and choose **Run as administrator**, then
+   press **Install Driver**.
+4. Restart the computer if the installer asks you to.
+
+VB-CABLE is a donationware made by VB-Audio (www.vb-cable.com). All participations
+are welcome; if you find it useful, please support its author.
+
+After installing, check your default playback device in **Settings → System →
+Sound**. Windows sometimes switches it to "CABLE Input", which makes your speakers go
+quiet. Set it back to your interface or speakers.
+
+### 2. Install Channel Router
+
+Open PowerShell and run:
+
+```powershell
+irm https://raw.githubusercontent.com/tave-teny/channel-router/main/install.ps1 | iex
+```
+
+The script installs into `%LOCALAPPDATA%\Programs\ChannelRouter`, adds a Start menu
+shortcut and tells you whether it found a virtual cable. It does not need
+administrator rights.
+
+If you prefer to do it by hand, download the Windows zip from the
+[releases page](https://github.com/tave-teny/channel-router/releases), unpack it
+anywhere and run `channel-router.exe`.
+
+The first time you run it, Windows SmartScreen may say the app is unrecognized,
+because the app is not code-signed. Choose **More info → Run anyway**.
+
+### 3. Match the sample rates
+
+The interface and VB-CABLE must use the same sample rate.
+
+1. Open **Settings → System → Sound → More sound settings**.
+2. On the **Playback** tab open **CABLE Input → Properties → Advanced** and note the
+   rate, for example 48000 Hz.
+3. On the **Recording** tab open your interface's **Properties → Advanced** and choose
+   the same rate.
+
+### 4. Route
+
+1. Switch loopback on at your interface.
+2. Open Channel Router.
+3. **Audio interface:** choose your interface.
+4. **Virtual cable:** choose **CABLE Input**.
+5. Check the wires as described in
+   [Finding the right channels](#finding-the-right-channels).
+6. Press **Start routing**.
+
+### 5. Use it in the browser
+
+In the browser app, choose **CABLE Output (VB-Audio Virtual Cable)** as the input
+device. Channel 1 is your instrument and channel 2 is the computer's audio.
+
+## macOS
+
+The macOS build compiles in CI but has not yet been tested on real hardware. Please
+report what you find.
+
+### 1. Install BlackHole 2ch
+
+Either download the installer from <https://existential.audio/blackhole/> or, with
+Homebrew:
+
+```sh
+brew install blackhole-2ch
+```
+
+BlackHole is free and open source. Please consider supporting its author.
+
+### 2. Install Channel Router
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
+```
+
+This puts **Channel Router.app** into `/Applications`. The app is not notarized. If
+macOS refuses to open it, right-click the app and choose **Open**, then confirm.
+
+The first time it starts routing, macOS asks for permission to use the microphone.
+Allow it; an audio interface counts as a microphone.
+
+### 3. Match the sample rates
+
+Open **Audio MIDI Setup** and set your interface and **BlackHole 2ch** to the same
+sample rate.
+
+### 4. Route
+
+1. Switch loopback on at your interface.
+2. Open Channel Router.
+3. **Audio interface:** choose your interface.
+4. **Virtual cable:** choose **BlackHole 2ch**.
+5. Check the wires and press **Start routing**.
+
+### 5. Use it in the browser
+
+In the browser app, choose **BlackHole 2ch** as the input device.
+
+## Finding the right channels
+
+The window shows the signal path from left to right. The inputs of your interface
+are on the left, the two channels the browser will hear are in the middle, and each
+connection is drawn as a wire:
+
+- **Ch 1 (instrument):** wire the input your instrument arrives on to it.
+- **Ch 2 (computer audio):** wire the loopback inputs to it. If two inputs go to the
+  same channel, they are averaged.
+
+To change a wire, click an input and then click **Ch 1** or **Ch 2**. Clicking the
+channel an input is already wired to disconnects it. An input feeds one browser
+channel at a time.
+
+To see which input is which, press **Start routing** and watch the level bars next
+to the inputs:
+
+- Play your instrument. The bar that moves is the instrument input.
+- Play some audio on the computer through the interface. The bars that move are the
+  loopback inputs.
+
+For an iRig HD X with loopback on, the instrument is input 3 and loopback is inputs
+1 and 2. Channel Router picks that mapping by default for any interface with three or
+more inputs.
+
+## Troubleshooting
+
+**"A virtual audio cable is needed"**
+No virtual cable was found. Install VB-CABLE (Windows) or BlackHole 2ch (macOS), then
+press **Refresh devices**.
+
+**"Could not start: sample rates differ"**
+Set the interface and the virtual cable to the same sample rate. See step 3 for your
+system above.
+
+**My interface shows only 2 channels in other apps but 3 here**
+That is expected on Windows. Windows applies voice processing to devices it treats as
+microphones, which hides channels and alters the sound. Channel Router bypasses it.
+This is also why you should use the virtual cable in the browser, not the interface
+directly.
+
+**The browser hears nothing**
+- Check that Channel Router says "Routing" and that the level bars next to **Ch 1** and **Ch 2** move.
+- Check that the browser app is using the virtual cable's recording end (**CABLE
+  Output** on Windows, **BlackHole 2ch** on macOS).
+- Check that the browser has permission to use the microphone.
+
+**My speakers went silent after installing VB-CABLE**
+Windows made "CABLE Input" the default playback device. Change it back in
+**Settings → System → Sound**.
+
+**The instrument sounds delayed**
+Routing adds a small delay of a few tens of milliseconds. Both channels are delayed by the same
+amount, so measurements that compare the instrument with the computer audio are not
+affected. Listen to your instrument through the interface's direct monitoring, not
+through the browser.
+
+**Dropouts counter goes up**
+A few at start are normal. If it keeps climbing, close other audio-heavy apps and
+check that both devices use the same sample rate.
+
+**"A device stopped responding"**
+The interface or the cable was unplugged or reconfigured. Press **Stop**, then
+**Start**.
+
+## Uninstall
+
+**Windows:** delete `%LOCALAPPDATA%\Programs\ChannelRouter` and the **Channel
+Router** shortcut in the Start menu. Settings are in `%APPDATA%\channel-router`.
+VB-CABLE is removed with its own setup program (**Remove Driver**).
+
+**macOS:** delete **Channel Router.app** from `/Applications`. Settings are in
+`~/Library/Application Support/channel-router`.

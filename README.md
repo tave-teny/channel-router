@@ -1,0 +1,132 @@
+# Channel Router
+
+Channel Router lets browser apps use an audio interface that has more than two input
+channels. You pick which channels of the interface matter, and it sends them to a
+2-channel virtual device that the browser can open.
+
+![Channel Router routing an iRig HD X to VB-CABLE](docs/images/app.png)
+
+## The problem it solves
+
+Browsers hand a web app at most two input channels. Some audio interfaces move the
+instrument to channel 3 when their loopback feature is on. The iRig HD X is one
+example: with loopback on, channels 1 and 2 carry the computer's audio and channel 3
+carries the instrument. A browser never sees channel 3, so a web app that wants both
+the instrument and the computer audio cannot get them.
+
+Channel Router reads all channels of the interface and writes the ones you choose to
+channels 1 and 2 of a virtual audio cable. In the browser you select the virtual
+cable as the input device.
+
+```
+audio interface             Channel Router               virtual cable        browser
+  Ch 1  loopback L  ─┐
+  Ch 2  loopback R  ─┴─ averaged ──────────────────────►   Ch 2          ►    Ch 2
+  Ch 3  instrument  ───────────────────────────────────►   Ch 1          ►    Ch 1
+```
+
+The instrument and the loopback come from the same device in the same buffer, so the
+timing between the two channels is preserved.
+
+## What you need
+
+- A virtual audio cable. Channel Router does not create one; it uses one you install:
+  - **Windows:** [VB-CABLE](https://vb-audio.com/Cable/) (www.vb-cable.com).
+    VB-CABLE is a donationware, all participations are welcome.
+  - **macOS:** [BlackHole 2ch](https://existential.audio/blackhole/), free and open
+    source. Please consider supporting its author.
+- An audio interface with loopback switched on.
+
+Channel Router is not affiliated with VB-Audio, Existential Audio or IK Multimedia.
+
+## Install
+
+See the [setup guide](docs/guide.md) for step-by-step instructions with
+troubleshooting.
+
+**Windows**, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/tave-teny/channel-router/main/install.ps1 | iex
+```
+
+This downloads the latest release into your user profile, adds a Start menu shortcut
+and tells you whether a virtual cable is installed. It does not need administrator
+rights and does not install any driver.
+
+**macOS**, in Terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
+```
+
+You can also download a zip from the
+[releases page](https://github.com/tave-teny/channel-router/releases) and run the app
+from wherever you unpack it.
+
+## Use
+
+1. Open Channel Router.
+2. Choose your audio interface and the virtual cable.
+3. Check the wires. Each wire runs from an input of the interface to browser
+   channel 1 or 2. To change one, click an input and then a browser channel. The
+   level bars show which input carries what while you play.
+4. Press **Start routing**.
+5. In the browser app, choose the virtual cable as the input device. For VB-CABLE
+   this is called **CABLE Output**.
+
+The app remembers your choices. Changes to the mapping apply immediately while it is
+routing.
+
+## Status
+
+| Platform | State |
+| --- | --- |
+| Windows 11 | Tested with an iRig HD X and VB-CABLE. |
+| macOS | Builds in CI. Not yet tested on real hardware. |
+
+Known limits:
+
+- One input device at a time. Interfaces that Windows splits into several 2-channel
+  devices are not combined yet.
+- The interface and the virtual cable must use the same sample rate.
+- Clock drift between the interface and the virtual cable is handled by dropping a
+  few old frames when the buffer fills, which can cause a rare click in long sessions.
+- The Windows build is not code-signed, so SmartScreen warns on first run. The macOS
+  build is not notarized.
+
+## Why Windows shows fewer channels
+
+Windows applies voice processing to capture devices it classifies as microphones.
+For the iRig HD X this reduces three channels to two, makes both channels identical
+and removes steady tones. Channel Router opens the device in WASAPI RAW mode, which
+skips that processing and delivers the real channels. No ASIO driver is needed.
+
+## Command line
+
+`channel-router-cli` runs the same engine from a terminal and adds diagnostics.
+
+```
+channel-router-cli list
+channel-router-cli probe --input "iRig HD X" --output "iRig HD X"
+channel-router-cli run --input "iRig HD X" --output "CABLE Input" --ch1 3 --ch2 1+2
+```
+
+`probe` plays a quiet test tone on the left and then the right output channel and
+reports which input channels it returns on. Use it to find the loopback channels of
+an interface.
+
+## Build from source
+
+Install [Rust](https://rustup.rs/), then:
+
+```
+cargo build --release
+```
+
+The binaries are `target/release/channel-router` (the app) and
+`target/release/channel-router-cli`.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
