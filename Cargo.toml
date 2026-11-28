@@ -1,6 +1,6 @@
 [package]
 name = "channel-router"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Routes chosen input channels of an audio interface to a 2-channel virtual device, so browsers can use them"
 license = "GPL-3.0-or-later"

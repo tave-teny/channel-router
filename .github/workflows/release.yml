@@ -109,9 +109,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # A tag with a hyphen, such as v0.2.0-rc1, is a trial: it is published as
+          # a pre-release, so "latest" keeps pointing at the last full release.
+          case "$GITHUB_REF_NAME" in
+            *-*) kind="--prerelease" ;;
+            *) kind="--latest" ;;
+          esac
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
-            --generate-notes \
+            --generate-notes $kind \
             channel-router-windows-x64-setup.exe channel-router-windows-x64.zip \
             channel-router-macos.pkg channel-router-macos.dmg channel-router-macos.zip
