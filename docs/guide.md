@@ -103,8 +103,8 @@ device. Channel 1 is your instrument and channel 2 is the computer's audio.
 
 ## macOS
 
-The macOS build has been tested with BlackHole 2ch, but not yet with a multi-channel
-interface. Please report what you find.
+The macOS build has been tested with an iRig HD X and BlackHole 2ch. There the
+interface shows up as one device with three inputs.
 
 ### 1. Install BlackHole 2ch
 

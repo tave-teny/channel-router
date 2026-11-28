@@ -75,9 +75,13 @@ enum Cmd {
         /// Add joined channels instead of averaging them (may clip)
         #[arg(long)]
         sum: bool,
-        /// Length of the buffer kept between input and output, in ms
+        /// Least length of the buffer kept between input and output, in ms. It always
+        /// holds at least two blocks
         #[arg(long, default_value_t = 20.0)]
         buffer_ms: f32,
+        /// Block size to ask the devices for, in frames. Smaller means less delay
+        #[arg(long)]
+        block_frames: Option<u32>,
         /// Do not use RAW mode on Windows. RAW is the default there: it skips the
         /// voice processing Windows applies and delivers the device's real channels
         #[arg(long)]
@@ -94,9 +98,9 @@ fn main() -> Result<()> {
         Cmd::Probe { input, output, level_db, no_raw } => probe(&input, &output, level_db, no_raw),
         Cmd::Lag { input, output, level_db } => lag(&input, &output, level_db),
         Cmd::Device { seconds } => device(seconds),
-        Cmd::Run { input, input2, output, ch1, ch2, sum, buffer_ms, no_raw, seconds } => {
+        Cmd::Run { input, input2, output, ch1, ch2, sum, buffer_ms, block_frames, no_raw, seconds } => {
             let inputs: Vec<String> = std::iter::once(input).chain(input2).collect();
-            run(inputs, output, &ch1, &ch2, sum, buffer_ms, no_raw, seconds)
+            run(inputs, output, &ch1, &ch2, sum, buffer_ms, block_frames, no_raw, seconds)
         }
     }
 }
@@ -147,6 +151,7 @@ fn run(
     ch2: &str,
     sum: bool,
     buffer_ms: f32,
+    block_frames: Option<u32>,
     no_raw: bool,
     seconds: Option<u64>,
 ) -> Result<()> {
@@ -157,7 +162,7 @@ fn run(
         in_channels += engine::input_format(input, no_raw)?.0;
     }
     let sources = [engine::parse_channels(ch1, in_channels)?, engine::parse_channels(ch2, in_channels)?];
-    let router = engine::start(&RouteConfig { inputs, output, sources: sources.clone(), sum, buffer_ms, no_raw })?;
+    let router = engine::start(&RouteConfig { inputs, output, sources: sources.clone(), sum, buffer_ms, block_frames, no_raw })?;
 
     let info = &router.info;
     let show = |s: &Vec<usize>| s.iter().map(|c| format!("Ch{}", c + 1)).collect::<Vec<_>>().join("+");
@@ -176,9 +181,12 @@ fn run(
         std::thread::sleep(Duration::from_secs(2));
         let s = &router.stats;
         println!(
-            "  level Ch1 {:>6.1} dB  Ch2 {:>6.1} dB   underruns {}  overruns {}  errors {}",
+            "  level Ch1 {:>6.1} dB  Ch2 {:>6.1} dB   latency {:>5.1} ms (block {}, buffered {})   underruns {}  overruns {}  errors {}",
             engine::to_db(s.take_out_peak(0)),
             engine::to_db(s.take_out_peak(1)),
+            s.latency_ms().unwrap_or(0.0),
+            s.block.load(Ordering::Relaxed),
+            s.buffered.load(Ordering::Relaxed),
             s.underruns.load(Ordering::Relaxed),
             s.overruns.load(Ordering::Relaxed),
             s.stream_errors.load(Ordering::Relaxed),

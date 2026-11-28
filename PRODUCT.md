@@ -79,7 +79,7 @@ Confirmed:
 - The interface is English only. Documentation, code comments and commit messages are
   English.
 - Windows 11 is tested with an iRig HD X and VB-CABLE. macOS 27 is tested with
-  BlackHole 2ch and the app's own device, but not yet with a multi-channel interface.
+  an iRig HD X, BlackHole 2ch and the app's own device.
 - Builds are not code-signed or notarized.
 
 Terminology used with users: "audio interface", "inputs" (In 1, In 2 ...), "virtual

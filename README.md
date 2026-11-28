@@ -97,7 +97,7 @@ is back. **Open at sign-in** starts the app hidden when you sign in.
 | Platform | State |
 | --- | --- |
 | Windows 11 | Tested with an iRig HD X and VB-CABLE. |
-| macOS | Tested on macOS 27 with BlackHole 2ch and with its own virtual device. Not yet tested with a multi-channel interface. |
+| macOS | Tested on macOS 27 with an iRig HD X, BlackHole 2ch and the app's own virtual device. |
 
 Known limits:
 

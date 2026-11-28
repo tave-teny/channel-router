@@ -165,6 +165,13 @@ pub struct Stats {
     pub underruns: AtomicU64,
     pub overruns: AtomicU64,
     pub stream_errors: AtomicU64,
+    /// Smoothed time a sound takes through the route, in microseconds. 0 until known.
+    latency_us: AtomicU32,
+    /// The largest block, in frames, any callback has handled so far. Devices hand
+    /// over sound in blocks, and the buffer between them has to hold a few of those.
+    pub block: AtomicUsize,
+    /// Frames waiting in the buffer when the output last looked.
+    pub buffered: AtomicUsize,
 }
 
 impl Stats {
@@ -175,6 +182,9 @@ impl Stats {
             underruns: AtomicU64::new(0),
             overruns: AtomicU64::new(0),
             stream_errors: AtomicU64::new(0),
+            latency_us: AtomicU32::new(0),
+            block: AtomicUsize::new(0),
+            buffered: AtomicUsize::new(0),
         }
     }
 
@@ -196,6 +206,23 @@ impl Stats {
         f32::from_bits(self.out_peak[ch].swap(0, Ordering::Relaxed))
     }
 
+    /// How long a sound takes from being captured by the input device to being handed
+    /// to the output device, in ms. `None` until the route has played something.
+    pub fn latency_ms(&self) -> Option<f32> {
+        match self.latency_us.load(Ordering::Relaxed) {
+            0 => None,
+            us => Some(us as f32 / 1000.0),
+        }
+    }
+
+    fn note_latency(&self, ns: i64) {
+        let us = (ns / 1000).clamp(1, u32::MAX as i64) as u32;
+        let old = self.latency_us.load(Ordering::Relaxed);
+        // Follow slowly, so the number is steady enough to read.
+        let next = if old == 0 { us } else { (old as i64 + (us as i64 - old as i64) / 16) as u32 };
+        self.latency_us.store(next.max(1), Ordering::Relaxed);
+    }
+
     pub fn in_channels(&self) -> usize {
         self.in_peak.len()
     }
@@ -214,8 +241,11 @@ pub struct RouteConfig {
     pub sources: [Vec<usize>; 2],
     /// Add joined channels instead of averaging them.
     pub sum: bool,
-    /// Length of the buffer kept between input and output, in ms.
+    /// Least length of the buffer kept between input and output, in ms. The buffer
+    /// always holds at least two blocks of the devices.
     pub buffer_ms: f32,
+    /// Block size to ask the devices for, in frames. `None` leaves the system's own.
+    pub block_frames: Option<u32>,
     /// Do not use RAW mode on Windows.
     pub no_raw: bool,
 }
@@ -281,9 +311,6 @@ struct Sync {
 /// What the input and output callbacks tell each other about the pace of the route.
 #[derive(Default)]
 struct Pace {
-    /// The largest block, in frames, any callback has handled so far. Devices hand
-    /// over sound in blocks, and the buffer between them has to hold a few of those.
-    block: AtomicUsize,
     /// Set once the output has started to play. Before that the inputs may run ahead
     /// and overflow, which is not a dropout.
     playing: AtomicBool,
@@ -323,7 +350,7 @@ impl Feeder {
             let next = if old == i64::MIN || (anchor - old).abs() > 5_000_000 { anchor } else { old + (anchor - old) / 8 };
             self.sync.anchor_ns.store(next, Ordering::Relaxed);
         }
-        self.pace.block.fetch_max(data.len() / self.mix.channels, Ordering::Relaxed);
+        self.stats.block.fetch_max(data.len() / self.mix.channels, Ordering::Relaxed);
         let mut overflowed = false;
         for frame in data.chunks_exact(self.mix.channels) {
             for (c, &s) in frame.iter().enumerate() {
@@ -507,7 +534,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         inputs.push(match o.raw_id {
             Some(id) => start_raw_input(&id, feeder)?,
             None => {
-                let stream_cfg: StreamConfig = o.cfg.clone().into();
+                let stream_cfg = stream_config(&o.cfg, cfg.block_frames);
                 let s = by_format!(o.cfg.sample_format(), build_input, &o.dev, stream_cfg, feeder)?;
                 s.play()?;
                 Box::new(s)
@@ -516,7 +543,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         offset += o.channels;
     }
 
-    let out_stream_cfg: StreamConfig = out_cfg.clone().into();
+    let out_stream_cfg = stream_config(&out_cfg, cfg.block_frames);
     let output = by_format!(
         out_cfg.sample_format(), build_output, &out_dev, out_stream_cfg, out_channels, target_frames, capacity_frames, pace, frame_ns, drains, stats.clone()
     )?;
@@ -534,6 +561,17 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         _inputs: inputs,
         _output: output,
     })
+}
+
+/// The config to open a stream with. `block_frames` asks the device to hand over
+/// sound in blocks of that many frames, within what it supports; smaller blocks mean
+/// less delay and more risk of dropouts. Without it the system's own size stays.
+fn stream_config(supported: &cpal::SupportedStreamConfig, block_frames: Option<u32>) -> StreamConfig {
+    let mut config: StreamConfig = supported.clone().into();
+    if let (Some(wanted), cpal::SupportedBufferSize::Range { min, max }) = (block_frames, *supported.buffer_size()) {
+        config.buffer_size = cpal::BufferSize::Fixed(wanted.clamp(min, max));
+    }
+    config
 }
 
 /// The output's default config if it already runs at `rate`, or else a config of
@@ -638,9 +676,9 @@ where
     let mut priming = true;
     let stream = dev.build_output_stream(
         cfg,
-        move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+        move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             pace.playing.store(true, Ordering::Relaxed);
-            let block = pace.block.fetch_max(data.len() / out_channels, Ordering::Relaxed).max(data.len() / out_channels);
+            let block = stats.block.fetch_max(data.len() / out_channels, Ordering::Relaxed).max(data.len() / out_channels);
             let target_frames = target_fill(asked_frames, block, capacity_frames);
             // An input that dropped frames has lost its place in time: empty the
             // buffers and line them up again.
@@ -651,18 +689,37 @@ where
                 }
                 priming = true;
             }
+            let fill = |drains: &[Drain]| drains.iter().map(Drain::frames).min().unwrap_or(0);
             if priming && drains.iter().all(|d| d.frames() >= target_frames) {
                 align(&mut drains, frame_ns);
+                // The inputs ran while the output was getting ready. Start from the
+                // target fill, not from whatever piled up, or all of it stays as delay.
+                let extra = fill(&drains).saturating_sub(target_frames);
+                for d in drains.iter_mut() {
+                    d.skip(extra);
+                }
                 priming = false;
             }
             // If the output clock runs slow and the buffers pile up, drop the oldest
             // frames from all of them alike, so latency does not grow.
-            let least = drains.iter().map(Drain::frames).min().unwrap_or(0);
-            if !priming && least > target_frames * 3 {
+            let mut least = fill(&drains);
+            if !priming && least > target_frames * 2 {
                 for d in drains.iter_mut() {
                     d.skip(least - target_frames);
                 }
+                least = target_frames;
                 stats.overruns.fetch_add(1, Ordering::Relaxed);
+            }
+            // Latency: when the frame about to be played was captured, against when it
+            // will play. If the two devices do not share a clock to compare, count
+            // what waits in the buffer instead.
+            if !priming {
+                let playback = i64::try_from(info.timestamp().playback.as_nanos()).ok();
+                let captured = drains.iter().filter_map(|d| d.head_ns(frame_ns)).min();
+                let measured = playback.zip(captured).map(|(p, c)| p - c).filter(|ns| (1..2_000_000_000).contains(ns));
+                stats.buffered.store(least, Ordering::Relaxed);
+                let buffered = (least as f64 * frame_ns) as i64;
+                stats.note_latency(measured.unwrap_or(buffered));
             }
             for frame in data.chunks_exact_mut(out_channels) {
                 let (mut l, mut r) = (0.0f32, 0.0f32);
