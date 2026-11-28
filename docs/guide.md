@@ -103,8 +103,8 @@ device. Channel 1 is your instrument and channel 2 is the computer's audio.
 
 ## macOS
 
-The macOS build compiles in CI but has not yet been tested on real hardware. Please
-report what you find.
+The macOS build has been tested with BlackHole 2ch, but not yet with a multi-channel
+interface. Please report what you find.
 
 ### 1. Install BlackHole 2ch
 
@@ -137,10 +137,12 @@ into `/Applications`:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
 ```
-### 3. Match the sample rates
 
-Open **Audio MIDI Setup** and set your interface and **BlackHole 2ch** to the same
-sample rate.
+### 3. Sample rates
+
+Nothing to do: when routing starts, Channel Router switches **BlackHole 2ch** to the
+sample rate of your interface. If it reports that the sample rates differ, open
+**Audio MIDI Setup** and set both devices to the same rate.
 
 ### 4. Route
 

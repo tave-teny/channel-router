@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use channel_router::engine::{self, RouteConfig};
+use channel_router::own_device;
 use clap::{Parser, Subcommand};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
@@ -48,6 +49,12 @@ enum Cmd {
         #[arg(long, default_value_t = -30.0, allow_hyphen_values = true)]
         level_db: f32,
     },
+    /// Show the app's own virtual device, "Channel Router", while this runs (macOS)
+    Device {
+        /// Exit after this many seconds instead of waiting for Ctrl+C
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
     /// Start routing (stop with Ctrl+C)
     Run {
         /// Input device: index from `list`, or part of its name
@@ -86,6 +93,7 @@ fn main() -> Result<()> {
         Cmd::List => list(),
         Cmd::Probe { input, output, level_db, no_raw } => probe(&input, &output, level_db, no_raw),
         Cmd::Lag { input, output, level_db } => lag(&input, &output, level_db),
+        Cmd::Device { seconds } => device(seconds),
         Cmd::Run { input, input2, output, ch1, ch2, sum, buffer_ms, no_raw, seconds } => {
             let inputs: Vec<String> = std::iter::once(input).chain(input2).collect();
             run(inputs, output, &ch1, &ch2, sum, buffer_ms, no_raw, seconds)
@@ -117,6 +125,21 @@ fn list() -> Result<()> {
     Ok(())
 }
 
+fn device(seconds: Option<u64>) -> Result<()> {
+    if !own_device::installed() {
+        bail!("the Channel Router audio driver is not installed");
+    }
+    let _holder = own_device::Holder::start().context("cannot turn the device on")?;
+    println!("{} is showing. Press Ctrl+C to take it away.", own_device::DEVICE_NAME);
+    match seconds {
+        Some(s) => std::thread::sleep(Duration::from_secs(s)),
+        None => loop {
+            std::thread::park();
+        },
+    }
+    Ok(())
+}
+
 fn run(
     inputs: Vec<String>,
     output: String,
@@ -127,6 +150,8 @@ fn run(
     no_raw: bool,
     seconds: Option<u64>,
 ) -> Result<()> {
+    // The app's own device exists only while something holds it.
+    let _own = output.eq_ignore_ascii_case(own_device::DEVICE_NAME).then(own_device::Holder::start).flatten();
     let mut in_channels = 0;
     for input in &inputs {
         in_channels += engine::input_format(input, no_raw)?.0;

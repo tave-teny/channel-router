@@ -34,7 +34,9 @@ timing between the two channels is preserved.
   - **Windows:** [VB-CABLE](https://vb-audio.com/Cable/) (www.vb-cable.com).
     VB-CABLE is a donationware, all participations are welcome.
   - **macOS:** [BlackHole 2ch](https://existential.audio/blackhole/), free and open
-    source. Please consider supporting its author.
+    source. Please consider supporting its author. Channel Router also has its own
+    virtual device for macOS, built on BlackHole; for now it has to be built from
+    source, see [driver/README.md](driver/README.md).
 - An audio interface with loopback switched on.
 
 Channel Router is not affiliated with VB-Audio, Existential Audio or IK Multimedia.
@@ -95,14 +97,15 @@ is back. **Open at sign-in** starts the app hidden when you sign in.
 | Platform | State |
 | --- | --- |
 | Windows 11 | Tested with an iRig HD X and VB-CABLE. |
-| macOS | Builds in CI. Not yet tested on real hardware. |
+| macOS | Tested on macOS 27 with BlackHole 2ch and with its own virtual device. Not yet tested with a multi-channel interface. |
 
 Known limits:
 
 - Up to two input devices. Devices that belong to one piece of hardware stay in step;
   two separate pieces of hardware drift apart over time, which matters for timing
   measurements.
-- The interface and the virtual cable must use the same sample rate.
+- The interface and the virtual cable must use the same sample rate. On macOS the
+  app switches the virtual cable to the interface's rate by itself.
 - Clock drift between the interface and the virtual cable is handled by dropping a
   few old frames when the buffer fills, which can cause a rare click in long sessions.
 - The Windows build is not code-signed, so SmartScreen warns on first run. The macOS

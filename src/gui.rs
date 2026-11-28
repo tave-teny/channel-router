@@ -1,8 +1,12 @@
 //! The desktop app. It shows the signal path left to right: the audio device and its
 //! inputs, the wires into the virtual cable, and what the other app has to select.
+//! The devices are chosen right there, in selectors that head each side.
 //!
 //! On Windows the app lives in the notification area: closing the window hides it
 //! and routing goes on. Elsewhere, closing the window quits.
+//!
+//! On macOS the app brings its own virtual device, "Channel Router". It exists while
+//! the app is open, unless the user turns it off, and is the output the app prefers.
 
 // A GUI app should not open a console window on Windows.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -13,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use channel_router::engine::{self, DeviceInfo, RouteConfig};
+use channel_router::own_device;
 use channel_router::service::{Service, State};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use serde::{Deserialize, Serialize};
@@ -58,10 +63,14 @@ const OUTPUT_CHANNELS: [&str; 2] = ["Ch 1", "Ch 2"];
 const WIRE_COLORS: [Color32; 2] = [theme::AMBER, theme::BLUE];
 
 const ROW_HEIGHT: f32 = 36.0;
-/// Height of the caption line at the top of the patch area.
+/// Height of the line of labels at the top of the patch area.
 const CAPTION_H: f32 = 26.0;
-/// Height of the line that names the second device between the two groups of inputs.
-const GROUP_H: f32 = 24.0;
+/// Height of the line with the device selectors, below the labels.
+const SELECT_H: f32 = 40.0;
+/// Height of the line with the second device's selector, between the groups of inputs.
+const SELECT2_H: f32 = 44.0;
+/// Height of the line with the link that adds a second device.
+const LINK_H: f32 = 26.0;
 /// Horizontal layout of the patch area, measured from its left edge.
 const PAD: f32 = 16.0;
 /// Both sides use the same measures, mirrored: a label at the outer edge, then the
@@ -71,6 +80,8 @@ const METER_W: f32 = 120.0;
 const IN_METER_X: f32 = PAD + LABEL_W + 14.0;
 /// Distance of a connection point from its own edge of the patch area.
 const IN_DOT_X: f32 = IN_METER_X + METER_W + 22.0;
+/// Width of a device selector: from the edge to just past the level bar.
+const SELECT_W: f32 = IN_METER_X + METER_W - PAD;
 
 /// What is remembered between launches.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
@@ -84,6 +95,13 @@ struct Settings {
     sources: [Vec<usize>; 2],
     sum: bool,
     start_on_launch: bool,
+    /// True when the app chose the output by itself. It may then move on to a better
+    /// one; an output the user picked stays.
+    #[serde(default)]
+    output_auto: bool,
+    /// The user turned off the app's own virtual device (macOS).
+    #[serde(default)]
+    own_device_off: bool,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -199,6 +217,52 @@ fn field_label(ui: &mut egui::Ui, direction: &str, what: &str) -> egui::Response
         ui.label(egui::RichText::new(what).size(12.5).color(theme::MUTED));
     })
     .response
+}
+
+/// Lays out ordinary controls in a fixed spot, without moving the surrounding layout.
+fn place<R>(ui: &mut egui::Ui, spot: egui::UiBuilder, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let mut child = ui.new_child(spot);
+    add(&mut child)
+}
+
+/// A check mark, drawn here so it looks the same on every system. It stands for
+/// "recommended"; give it that as hover text.
+fn check_mark(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    let c = rect.center();
+    let points = vec![c + vec2(-5.5, 0.5), c + vec2(-1.5, 4.5), c + vec2(5.5, -4.0)];
+    ui.painter().add(egui::Shape::line(points, Stroke::new(2.0, color)));
+    response
+}
+
+/// An amber warning triangle centered on `center`. Give it the warning as hover text.
+fn caution_mark(ui: &mut egui::Ui, center: Pos2) -> egui::Response {
+    let response = ui.interact(Rect::from_center_size(center, vec2(24.0, 24.0)), ui.scope_id().with("caution"), Sense::hover());
+    let points = vec![center + vec2(0.0, -9.0), center + vec2(10.0, 8.0), center + vec2(-10.0, 8.0)];
+    ui.painter().add(egui::Shape::convex_polygon(points, theme::AMBER, Stroke::NONE));
+    ui.painter().line_segment([center + vec2(0.0, -3.0), center + vec2(0.0, 2.5)], Stroke::new(2.0, theme::WELL));
+    ui.painter().circle_filled(center + vec2(0.0, 5.2), 1.2, theme::WELL);
+    response
+}
+
+/// True when both input devices have a wire: the first one's inputs come before
+/// `first`, the second one's from there up to `channels`.
+fn drifts(sources: &[Vec<usize>; 2], first: usize, channels: usize) -> bool {
+    let wired = |range: std::ops::Range<usize>| sources.iter().flatten().any(|c| range.contains(c));
+    wired(0..first) && wired(first..channels)
+}
+
+/// A square button with a cross, for taking something away.
+fn remove_button(ui: &mut egui::Ui) -> egui::Response {
+    let side = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let fill = if response.hovered() { theme::SURFACE_HOVER } else { theme::SURFACE };
+    ui.painter().rect(rect, 6.0, fill, Stroke::new(1.0, theme::EDGE), egui::StrokeKind::Inside);
+    let (c, r) = (rect.center(), 4.5);
+    let stroke = Stroke::new(1.6, theme::TEXT);
+    ui.painter().line_segment([c + vec2(-r, -r), c + vec2(r, r)], stroke);
+    ui.painter().line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A filled arrowhead pointing right, with its tip at `tip`.
@@ -383,6 +447,10 @@ struct App {
     tray: Option<tray_icon::TrayIcon>,
     #[cfg(windows)]
     open_at_login: bool,
+    /// True when the driver of the app's own virtual device is installed.
+    own_installed: bool,
+    /// Keeps the app's own virtual device present. Dropping it takes the device away.
+    own: Option<own_device::Holder>,
 }
 
 impl App {
@@ -408,13 +476,36 @@ impl App {
             tray: tray::create(ctx, quit.clone()),
             #[cfg(windows)]
             open_at_login: login::is_enabled(),
+            own_installed: own_device::installed(),
+            own: None,
             quit,
         };
+        app.sync_own_device();
         app.refresh_devices();
         if app.settings.start_on_launch && !app.settings.input.is_empty() && !app.settings.output.is_empty() {
             app.start();
         }
         app
+    }
+
+    /// Brings up the app's own virtual device, or takes it away, to match the
+    /// settings. Returns once the change is visible in the device lists.
+    fn sync_own_device(&mut self) {
+        if self.settings.own_device_off {
+            self.own = None;
+        } else if self.own.is_none() && self.own_installed {
+            self.own = own_device::Holder::start();
+        }
+    }
+
+    /// Applies a change of the own-device setting.
+    fn set_own_device(&mut self, on: bool, state: &State) {
+        self.settings.own_device_off = !on;
+        self.sync_own_device();
+        self.refresh_devices();
+        if state.wanted {
+            self.start();
+        }
     }
 
     fn refresh_devices(&mut self) {
@@ -427,12 +518,17 @@ impl App {
             self.outputs.retain(|d| !engine::is_virtual_cable(&d.name));
         }
 
-        // Pick an installed virtual cable automatically: on first run, and when the
-        // output chosen earlier is no longer there. A deliberate other choice stays.
+        // Pick a virtual cable automatically: on first run, and when the output chosen
+        // earlier is no longer there. The app's own device comes first, and an output
+        // the app picked itself gives way to it. A deliberate other choice stays.
+        let own = self.outputs.iter().find(|d| own_device::is_own_device(&d.name));
+        let best = own.or_else(|| self.outputs.iter().find(|d| engine::is_virtual_cable(&d.name)));
         let missing = !self.outputs.iter().any(|d| d.name == self.settings.output);
-        if self.settings.output.is_empty() || missing {
-            if let Some(d) = self.outputs.iter().find(|d| engine::is_virtual_cable(&d.name)) {
+        let better = self.settings.output_auto && own.is_some_and(|d| d.name != self.settings.output);
+        if self.settings.output.is_empty() || missing || better {
+            if let Some(d) = best {
                 self.settings.output = d.name.clone();
+                self.settings.output_auto = true;
             }
         }
     }
@@ -526,7 +622,28 @@ impl App {
         }
     }
 
-    fn setup_notice(&mut self, ui: &mut egui::Ui) {
+    fn setup_notice(&mut self, ui: &mut egui::Ui, state: &State) {
+        // The app's own device is installed but switched off: offer to switch it on.
+        if self.own_installed && self.settings.own_device_off {
+            let mut turn_on = false;
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0, theme::AMBER))
+                .corner_radius(8)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new("The Channel Router device is turned off").strong());
+                    ui.horizontal(|ui| {
+                        turn_on = ui.button("Turn it on").clicked();
+                        ui.label(egui::RichText::new("Other apps receive the sound through it.").size(12.5).color(theme::MUTED));
+                    });
+                });
+            if turn_on {
+                self.set_own_device(true, state);
+            }
+            return;
+        }
         let mut refresh = false;
         egui::Frame::new()
             .fill(theme::SURFACE)
@@ -554,182 +671,172 @@ impl App {
         }
     }
 
-    /// The device choices, in two equal halves like the two sides of the patch area
-    /// below them.
-    fn device_row(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut changed = false;
-        let gap = 14.0;
-        let half = (ui.available_width() - gap) / 2.0;
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-
-            ui.allocate_ui_with_layout(vec2(half, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.set_width(half);
-                let label = field_label(ui, "From", "your audio device");
-                if let Some(d) = self.input_device() {
-                    if d.raw && d.channels != d.default_channels {
-                        label.on_hover_text(format!(
-                            "This device has {} inputs. Windows lets other apps see only {}.",
-                            d.channels, d.default_channels
-                        ));
-                    }
-                }
-                egui::ComboBox::from_id_salt("input")
-                    .width(half - 8.0)
-                    .truncate()
-                    .selected_text(if self.settings.input.is_empty() { "Choose..." } else { &self.settings.input })
-                    .show_ui(ui, |ui| {
-                        for d in &self.inputs {
-                            let label = format!("{}  ({} inputs)", d.name, d.channels);
-                            if ui.selectable_label(self.settings.input == d.name, label).clicked() && self.settings.input != d.name {
-                                self.settings.input = d.name.clone();
-                                self.settings.sources = default_sources(d.channels);
-                                self.armed = None;
-                                changed = true;
-                            }
-                        }
-                    });
-
-                // Some interfaces show up as several devices, with the instrument on
-                // one and the computer's sound on another. A second device covers that.
-                let first = self.input_device().map_or(0, |d| d.channels);
-                if self.settings.input2.is_empty() {
-                    if first > 0 && ui.link(egui::RichText::new("Add a second device").size(12.5)).clicked() {
-                        if let Some(d) = self.inputs.iter().find(|d| d.name != self.settings.input) {
-                            self.settings.input2 = d.name.clone();
-                            changed = true;
-                        }
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        if ui.button("Remove").clicked() {
-                            self.settings.input2.clear();
-                            self.unwire_second(first);
-                            self.armed = None;
-                            changed = true;
-                        }
-                        let mut chosen = None;
-                        egui::ComboBox::from_id_salt("input2")
-                            .width(ui.available_width() - 8.0)
-                            .truncate()
-                            .selected_text(&self.settings.input2)
-                            .show_ui(ui, |ui| {
-                                for d in &self.inputs {
-                                    let label = format!("{}  ({} inputs)", d.name, d.channels);
-                                    if ui.selectable_label(self.settings.input2 == d.name, label).clicked() && self.settings.input2 != d.name {
-                                        chosen = Some(d.name.clone());
-                                    }
-                                }
-                            });
-                        if let Some(name) = chosen {
-                            self.settings.input2 = name;
-                            self.unwire_second(first);
-                            self.armed = None;
-                            changed = true;
-                        }
-                    });
-                }
-            });
-
-            // The destination is another app. The device that carries the sound there
-            // is found automatically when a known one is installed, so most people
-            // never have to open this list.
-            ui.allocate_ui_with_layout(vec2(half, 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.set_width(half);
-                let present = self.output_present();
-                let recommended = present && engine::is_virtual_cable(&self.settings.output);
-                let selected = if self.settings.output.is_empty() {
-                    "Choose...".to_string()
-                } else if present {
-                    self.settings.output.clone()
-                } else {
-                    format!("{}  (not found)", self.settings.output)
-                };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(egui::RichText::new("To").size(13.5).strong().color(theme::TEXT));
-                    ui.label(egui::RichText::new("another app, through").size(12.5).color(theme::MUTED));
-                    if recommended {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(8.0);
-                            ui.label(egui::RichText::new("Recommended").size(12.5).color(theme::GREEN));
-                        });
-                    }
-                });
-                egui::ComboBox::from_id_salt("output")
-                    .width(half - 8.0)
-                    .truncate()
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        let mut pick = |ui: &mut egui::Ui, d: &DeviceInfo, label: String| {
-                            if ui.selectable_label(self.settings.output == d.name, label).clicked() && self.settings.output != d.name {
-                                self.settings.output = d.name.clone();
-                                changed = true;
-                            }
-                        };
-                        // Known virtual cables come first and are marked.
-                        for d in self.outputs.iter().filter(|d| engine::is_virtual_cable(&d.name)) {
-                            pick(ui, d, format!("{}   (recommended)", d.name));
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Other outputs play out loud").size(12.5).color(theme::MUTED));
-                        for d in self.outputs.iter().filter(|d| !engine::is_virtual_cable(&d.name)) {
-                            pick(ui, d, d.name.clone());
-                        }
-                    });
-            });
-        });
-
-        if self.second_device().is_some() && !engine::same_hardware(&self.settings.input, &self.settings.input2) {
-            ui.colored_label(theme::AMBER, "These are two separate devices. Their timing can drift apart over time.");
-        }
-        if self.output_present() && !engine::is_virtual_cable(&self.settings.output) {
-            ui.colored_label(theme::AMBER, "This output plays out loud. Other apps cannot record from it.");
-        }
-        changed
-    }
-
-    /// The patch area: inputs on the left, output channels on the right, a wire for
-    /// each connection. Click an input, then an output channel, to toggle a wire.
+    /// The patch area: the whole signal path in one place. On the left, each input
+    /// device is chosen in a selector that heads its inputs; on the right, the output
+    /// is chosen above its two channels. A wire shows each connection. Click an input,
+    /// then an output channel, to toggle a wire.
     fn patch(&mut self, ui: &mut egui::Ui) -> bool {
         let (first, second) = self.channel_groups();
         let channels = first + second;
-        // The second device's inputs sit below a line that names the device.
-        let group_gap = if second > 0 { GROUP_H } else { 0.0 };
-        let block = channels.max(2) as f32 * ROW_HEIGHT + group_gap;
-        let height = CAPTION_H + block + 16.0;
+        let has_second = !self.settings.input2.is_empty();
+        // The second device's selector sits between the two groups of inputs. Without
+        // a second device, a link to add one sits below the inputs.
+        let second_head = if has_second { SELECT2_H } else { 0.0 };
+        let link_h = if !has_second && first > 0 { LINK_H } else { 0.0 };
+        let rows_h = channels.max(2) as f32 * ROW_HEIGHT + second_head;
+        let height = 8.0 + CAPTION_H + SELECT_H + rows_h + link_h + 12.0;
         let (rect, background) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         ui.painter().rect_filled(rect, 10.0, theme::WELL);
 
         let font = FontId::proportional(14.0);
-        let small = FontId::proportional(12.5);
-        if channels == 0 {
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Choose your audio device", font, theme::MUTED);
-            return false;
-        }
         let mut changed = false;
 
-        // Captions say which side is which: sound enters on the left and leaves on
-        // the right.
-        let caption_y = rect.top() + 6.0 + CAPTION_H / 2.0;
-        ui.painter().text(pos2(rect.left() + PAD, caption_y), Align2::LEFT_CENTER, "Sound comes in", small.clone(), theme::MUTED);
-        ui.painter().text(pos2(rect.right() - PAD, caption_y), Align2::RIGHT_CENTER, "Sound goes out", small.clone(), theme::MUTED);
-
-        let top = rect.top() + 6.0 + CAPTION_H;
-        let in_y = |c: usize| top + ROW_HEIGHT * (c as f32 + 0.5) + if c >= first { group_gap } else { 0.0 };
-        // Center the two output channels against the block of inputs.
-        let out_top = top + (block - 2.0 * ROW_HEIGHT) / 2.0;
-        let out_y = |ch: usize| out_top + ROW_HEIGHT * (ch as f32 + 0.5);
+        let label_top = rect.top() + 8.0;
+        let select_top = label_top + CAPTION_H;
+        let top = select_top + SELECT_H;
+        let left = rect.left() + PAD;
+        let right = rect.right() - PAD;
+        let in_y = |c: usize| top + ROW_HEIGHT * (c as f32 + 0.5) + if c >= first { second_head } else { 0.0 };
+        let out_y = |ch: usize| top + ROW_HEIGHT * (ch as f32 + 0.5);
         let in_dot = |c: usize| pos2(rect.left() + IN_DOT_X, in_y(c));
         let out_dot = |ch: usize| pos2(rect.right() - IN_DOT_X, out_y(ch));
         let connected_to = |sources: &[Vec<usize>; 2], c: usize| -> Option<usize> {
             (0..2).find(|&ch| sources[ch].contains(&c))
         };
-        if second > 0 {
-            let y = top + first as f32 * ROW_HEIGHT + GROUP_H / 2.0;
-            let area = Rect::from_min_max(pos2(rect.left() + PAD, y - GROUP_H / 2.0), pos2(rect.left() + IN_DOT_X - 14.0, y + GROUP_H / 2.0));
-            ui.painter().with_clip_rect(area).text(area.left_center(), Align2::LEFT_CENTER, &self.settings.input2, small.clone(), theme::MUTED);
+        // A piece of the patch area that holds ordinary controls.
+        let slot = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), vec2(w, h));
+        let row = |r: Rect| egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center));
+
+        // Left heading: where the sound comes from.
+        place(ui, row(slot(left, label_top, SELECT_W, CAPTION_H)), |ui| {
+            let label = field_label(ui, "From", "your audio device");
+            if let Some(d) = self.input_device() {
+                if d.raw && d.channels != d.default_channels {
+                    label.on_hover_text(format!(
+                        "This device has {} inputs. Windows lets other apps see only {}.",
+                        d.channels, d.default_channels
+                    ));
+                }
+            }
+        });
+        place(ui, row(slot(left, select_top, SELECT_W, SELECT_H - 6.0)), |ui| {
+            egui::ComboBox::from_id_salt("input")
+                .width(SELECT_W)
+                .truncate()
+                .selected_text(if self.settings.input.is_empty() { "Choose..." } else { &self.settings.input })
+                .show_ui(ui, |ui| {
+                    for d in &self.inputs {
+                        let label = format!("{}  ({} inputs)", d.name, d.channels);
+                        if ui.selectable_label(self.settings.input == d.name, label).clicked() && self.settings.input != d.name {
+                            self.settings.input = d.name.clone();
+                            self.settings.sources = default_sources(d.channels);
+                            self.armed = None;
+                            changed = true;
+                        }
+                    }
+                });
+        });
+
+        // Some interfaces show up as several devices, with the instrument on one and
+        // the computer's sound on another. A second device covers that.
+        if has_second {
+            let y = top + first as f32 * ROW_HEIGHT + 6.0;
+            place(ui, row(slot(left, y, SELECT_W, SELECT2_H - 10.0)), |ui| {
+                let mut chosen = None;
+                egui::ComboBox::from_id_salt("input2")
+                    .width(SELECT_W - 40.0)
+                    .truncate()
+                    .selected_text(&self.settings.input2)
+                    .show_ui(ui, |ui| {
+                        for d in &self.inputs {
+                            let label = format!("{}  ({} inputs)", d.name, d.channels);
+                            if ui.selectable_label(self.settings.input2 == d.name, label).clicked() && self.settings.input2 != d.name {
+                                chosen = Some(d.name.clone());
+                            }
+                        }
+                    });
+                if let Some(name) = chosen {
+                    self.settings.input2 = name;
+                    self.unwire_second(first);
+                    self.armed = None;
+                    changed = true;
+                }
+                if remove_button(ui).on_hover_text("Remove this device").clicked() {
+                    self.settings.input2.clear();
+                    self.unwire_second(first);
+                    self.armed = None;
+                    changed = true;
+                }
+            });
+            // Two separate pieces of hardware run on separate clocks. That matters as
+            // soon as both have a wire, whichever channels the wires go to.
+            if drifts(&self.settings.sources, first, channels) && !engine::same_hardware(&self.settings.input, &self.settings.input2) {
+                let center = pos2(rect.left() + IN_DOT_X, y + (SELECT2_H - 10.0) / 2.0);
+                caution_mark(ui, center).on_hover_text(
+                    "These are two separate devices. Their timing drifts apart over time, so the two do not stay in step.",
+                );
+            }
+        } else if first > 0 {
+            let y = top + rows_h;
+            place(ui, row(slot(left, y, SELECT_W, LINK_H)), |ui| {
+                if ui.link(egui::RichText::new("Add a second device").size(12.5)).clicked() {
+                    if let Some(d) = self.inputs.iter().find(|d| d.name != self.settings.input) {
+                        self.settings.input2 = d.name.clone();
+                        changed = true;
+                    }
+                }
+            });
+        }
+
+        // Right heading: the destination is another app. The device that carries the
+        // sound there is found automatically when a known one is installed, so most
+        // people never have to open this list.
+        let present = self.output_present();
+        let recommended = present && engine::is_virtual_cable(&self.settings.output);
+        let selected = if self.settings.output.is_empty() {
+            "Choose...".to_string()
+        } else if present {
+            self.settings.output.clone()
+        } else {
+            format!("{}  (not found)", self.settings.output)
+        };
+        place(ui, row(slot(right - SELECT_W, label_top, SELECT_W, CAPTION_H)), |ui| {
+            field_label(ui, "To", "another app, through");
+            if recommended {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    check_mark(ui, theme::GREEN).on_hover_text("Recommended");
+                });
+            }
+        });
+        place(ui, row(slot(right - SELECT_W, select_top, SELECT_W, SELECT_H - 6.0)), |ui| {
+            egui::ComboBox::from_id_salt("output")
+                .width(SELECT_W)
+                .truncate()
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    let mut pick = |ui: &mut egui::Ui, d: &DeviceInfo, label: String| {
+                        if ui.selectable_label(self.settings.output == d.name, label).clicked() && self.settings.output != d.name {
+                            self.settings.output = d.name.clone();
+                            self.settings.output_auto = false;
+                            changed = true;
+                        }
+                    };
+                    // Known virtual cables come first, above the line.
+                    for d in self.outputs.iter().filter(|d| engine::is_virtual_cable(&d.name)) {
+                        pick(ui, d, d.name.clone());
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Other outputs play out loud").size(12.5).color(theme::MUTED));
+                    for d in self.outputs.iter().filter(|d| !engine::is_virtual_cable(&d.name)) {
+                        pick(ui, d, d.name.clone());
+                    }
+                });
+        });
+
+        if channels == 0 {
+            let middle = pos2(rect.center().x, top + rows_h / 2.0);
+            ui.painter().text(middle, Align2::CENTER_CENTER, "Choose your audio device", font, theme::MUTED);
+            return changed;
         }
 
         // Wires first, so the dots sit on top of them.
@@ -741,7 +848,7 @@ impl App {
             }
         }
         // While an input is selected, show where a click would connect it.
-        if let Some(c) = self.armed {
+        if let Some(c) = self.armed.filter(|&c| c < channels) {
             for ch in 0..2 {
                 if !self.settings.sources[ch].contains(&c) {
                     ui.painter().add(wire(in_dot(c), out_dot(ch) - vec2(8.0, 0.0), Stroke::new(1.0, theme::IDLE)));
@@ -771,7 +878,7 @@ impl App {
                 ui.painter().rect_filled(hit.shrink2(vec2(0.0, 3.0)), 6.0, theme::SURFACE);
             }
             ui.painter().text(
-                pos2(rect.left() + PAD, y),
+                pos2(left, y),
                 Align2::LEFT_CENTER,
                 format!("In {}", c + 1),
                 font.clone(),
@@ -788,14 +895,31 @@ impl App {
             if armed {
                 ui.painter().circle_stroke(dot, 10.0, Stroke::new(2.0, theme::TEXT));
             }
+            // The selected input's wire can be removed right where it starts.
+            if armed && target.is_some() {
+                let center = dot + vec2(30.0, 0.0);
+                let spot = Rect::from_center_size(center, vec2(22.0, 22.0));
+                let remove = ui
+                    .interact(spot, ui.scope_id().with(("unwire", c)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Remove this wire");
+                let fill = if remove.hovered() { theme::SURFACE_HOVER } else { theme::SURFACE };
+                ui.painter().circle(center, 9.5, fill, Stroke::new(1.0, theme::EDGE));
+                let stroke = Stroke::new(1.6, theme::TEXT);
+                ui.painter().line_segment([center + vec2(-3.5, -3.5), center + vec2(3.5, 3.5)], stroke);
+                ui.painter().line_segment([center + vec2(-3.5, 3.5), center + vec2(3.5, -3.5)], stroke);
+                if remove.clicked() {
+                    self.disconnect(c);
+                    changed = true;
+                }
+            }
         }
 
         // Output channels, mirrored: arrowhead, meter, then the name at the edge.
-        let right = rect.right() - 6.0;
         for ch in 0..2 {
             let y = out_y(ch);
             let dot = out_dot(ch);
-            let hit = Rect::from_min_max(pos2(dot.x - 14.0, y - ROW_HEIGHT / 2.0), pos2(right, y + ROW_HEIGHT / 2.0));
+            let hit = Rect::from_min_max(pos2(dot.x - 14.0, y - ROW_HEIGHT / 2.0), pos2(rect.right() - 6.0, y + ROW_HEIGHT / 2.0));
             let mut response = ui.interact(hit, ui.scope_id().with(("out", ch)), Sense::click());
             if self.armed.is_some() {
                 response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -813,8 +937,7 @@ impl App {
             // The wire ends in an arrowhead: sound flows into the output channel.
             let color = if self.settings.sources[ch].is_empty() { theme::IDLE } else { WIRE_COLORS[ch] };
             ui.painter().add(arrowhead(dot + vec2(4.0, 0.0), color));
-            let edge = rect.right() - PAD;
-            ui.painter().text(pos2(edge, y), Align2::RIGHT_CENTER, OUTPUT_CHANNELS[ch], font.clone(), theme::TEXT);
+            ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, OUTPUT_CHANNELS[ch], font.clone(), theme::TEXT);
             let meter = Rect::from_min_size(pos2(dot.x + 22.0, y - 3.0), vec2(METER_W, 6.0));
             paint_meter(ui, meter, self.out_levels[ch]);
         }
@@ -826,24 +949,24 @@ impl App {
         changed
     }
 
+    /// Cautions about the chosen devices, below the patch area.
+    fn cautions(&self, ui: &mut egui::Ui) {
+        if self.output_present() && !engine::is_virtual_cable(&self.settings.output) {
+            ui.colored_label(theme::AMBER, "This output plays out loud. Other apps cannot record from it.");
+        }
+    }
+
     /// One short line under the patch area: how to rewire on the left, and what to
     /// select in the receiving app on the right.
-    fn hint(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut changed = false;
+    fn hint(&mut self, ui: &mut egui::Ui) {
         let text = match self.armed {
+            Some(c) if self.is_wired(c) => format!("In {} selected. Click a channel to move its wire, or the cross to remove it.", c + 1),
             Some(c) => format!("In {} selected. Click a channel to connect it.", c + 1),
             None if self.input_channels() > 0 => "Click an input, then a channel, to connect. Right-click an input to remove its wire.".to_string(),
             None => String::new(),
         };
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(text).size(12.5).color(theme::MUTED));
-            // The selected input's wire can be removed right here.
-            if let Some(c) = self.armed.filter(|&c| self.is_wired(c)) {
-                if ui.small_button("Remove wire").clicked() {
-                    self.disconnect(c);
-                    changed = true;
-                }
-            }
             // The last hop happens in whichever app records the sound, so say it where
             // the output ends.
             if self.output_present() {
@@ -854,11 +977,11 @@ impl App {
                 });
             }
         });
-        changed
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, state: &State) {
         let ready = !self.settings.input.is_empty() && !self.settings.output.is_empty();
+        let mut own_device_wanted = None;
         ui.horizontal(|ui| {
             let size = vec2(124.0, 36.0);
             if state.wanted {
@@ -911,8 +1034,21 @@ impl App {
                     }
                 }
                 ui.checkbox(&mut self.settings.start_on_launch, "Start when opened");
+                if self.own_installed {
+                    let mut on = !self.settings.own_device_off;
+                    if ui
+                        .checkbox(&mut on, "Channel Router device")
+                        .on_hover_text("Show a device named Channel Router to other apps while this app is open")
+                        .changed()
+                    {
+                        own_device_wanted = Some(on);
+                    }
+                }
             });
         });
+        if let Some(on) = own_device_wanted {
+            self.set_own_device(on, state);
+        }
         // The reason for waiting, in words, when there is one.
         if let (None, true, Some(reason)) = (&state.running, state.wanted, &state.error) {
             ui.label(egui::RichText::new(reason).size(12.5).color(theme::MUTED));
@@ -951,6 +1087,26 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        // Debug builds can save a picture of the window and quit, to look at a layout:
+        // CHANNEL_ROUTER_SCREENSHOT=<file> writes width, height (u32, little endian)
+        // and then the RGBA pixels.
+        if cfg!(debug_assertions) {
+            if let Some(path) = std::env::var_os("CHANNEL_ROUTER_SCREENSHOT") {
+                if ctx.cumulative_frame_nr() == 30 {
+                    let shot = egui::ScreenshotCallback::new(move |image| {
+                        let mut bytes = Vec::with_capacity(8 + image.pixels.len() * 4);
+                        bytes.extend_from_slice(&(image.width() as u32).to_le_bytes());
+                        bytes.extend_from_slice(&(image.height() as u32).to_le_bytes());
+                        bytes.extend(image.pixels.iter().flat_map(|p| p.to_array()));
+                        let _ = std::fs::write(&path, bytes);
+                        std::process::exit(0);
+                    });
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(shot));
+                }
+                ctx.request_repaint();
+            }
+        }
+
         let state = self.service.state();
         self.update_meters(&state);
         let mut remap = key_remap;
@@ -959,13 +1115,12 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(panel).show(ui, |ui| {
             let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if !self.has_virtual_cable() {
-                    self.setup_notice(ui);
+                    self.setup_notice(ui, &state);
                     ui.add_space(8.0);
                 }
-                remap |= self.device_row(ui);
-                ui.add_space(4.0);
                 remap |= self.patch(ui);
-                remap |= self.hint(ui);
+                self.cautions(ui);
+                self.hint(ui);
                 ui.add_space(8.0);
                 self.controls(ui, &state);
             });
@@ -1011,7 +1166,17 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_side_name, default_sources, meter_fraction, toggle_wire};
+    use super::{capture_side_name, default_sources, drifts, meter_fraction, toggle_wire};
+
+    #[test]
+    fn two_devices_drift_only_when_both_are_wired() {
+        // Two inputs on the first device, one on the second.
+        assert!(drifts(&[vec![0], vec![2]], 2, 3));
+        assert!(drifts(&[vec![0, 2], vec![]], 2, 3));
+        assert!(!drifts(&[vec![0], vec![1]], 2, 3));
+        assert!(!drifts(&[vec![], vec![2]], 2, 3));
+        assert!(!drifts(&[vec![0], vec![1]], 2, 2));
+    }
 
     #[test]
     fn wiring_an_input_moves_it_and_clicking_again_removes_it() {
@@ -1046,6 +1211,7 @@ mod tests {
     fn names_the_recording_end_of_the_cable() {
         assert_eq!(capture_side_name("CABLE Input(VB-Audio Virtual Cable)"), "CABLE Output");
         assert_eq!(capture_side_name("BlackHole 2ch"), "BlackHole 2ch");
+        assert_eq!(capture_side_name("Channel Router"), "Channel Router");
         assert_eq!(capture_side_name(""), "the virtual cable");
     }
 }

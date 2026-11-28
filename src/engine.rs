@@ -8,7 +8,7 @@
 //! lines the buffers up by the capture time of their oldest sample.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -92,7 +92,7 @@ pub fn output_devices() -> Result<Vec<DeviceInfo>> {
 /// True when the name looks like the playback side of a known virtual cable.
 pub fn is_virtual_cable(name: &str) -> bool {
     let n = name.to_lowercase();
-    n.contains("cable input") || n.contains("blackhole") || n.contains("vb-cable")
+    crate::own_device::is_own_device(name) || n.contains("cable input") || n.contains("blackhole") || n.contains("vb-cable")
 }
 
 /// True when two device names look like parts of one piece of hardware. Windows
@@ -278,12 +278,30 @@ struct Sync {
     resync: AtomicBool,
 }
 
+/// What the input and output callbacks tell each other about the pace of the route.
+#[derive(Default)]
+struct Pace {
+    /// The largest block, in frames, any callback has handled so far. Devices hand
+    /// over sound in blocks, and the buffer between them has to hold a few of those.
+    block: AtomicUsize,
+    /// Set once the output has started to play. Before that the inputs may run ahead
+    /// and overflow, which is not a dropout.
+    playing: AtomicBool,
+}
+
+/// How many frames to keep buffered: the length asked for, but never less than two
+/// of the largest blocks seen, and never more than a quarter of the buffer.
+fn target_fill(asked: usize, block: usize, capacity: usize) -> usize {
+    asked.max(2 * block).min(capacity / 4)
+}
+
 /// The writing end of one input device's buffer.
 struct Feeder {
     mix: DeviceMix,
     producer: rtrb::Producer<f32>,
     sync: Arc<Sync>,
     stats: Arc<Stats>,
+    pace: Arc<Pace>,
     /// Frames written so far.
     pushed: u64,
     frame_ns: f64,
@@ -305,6 +323,8 @@ impl Feeder {
             let next = if old == i64::MIN || (anchor - old).abs() > 5_000_000 { anchor } else { old + (anchor - old) / 8 };
             self.sync.anchor_ns.store(next, Ordering::Relaxed);
         }
+        self.pace.block.fetch_max(data.len() / self.mix.channels, Ordering::Relaxed);
+        let mut overflowed = false;
         for frame in data.chunks_exact(self.mix.channels) {
             for (c, &s) in frame.iter().enumerate() {
                 Stats::note(&self.stats.in_peak[self.mix.offset + c], f32::from_sample_(s));
@@ -312,8 +332,7 @@ impl Feeder {
             // Push only when a whole frame (two samples) fits, so left and right never
             // get out of step.
             if self.producer.slots() < 2 {
-                self.stats.overruns.fetch_add(1, Ordering::Relaxed);
-                self.sync.resync.store(true, Ordering::Relaxed);
+                overflowed = true;
                 continue;
             }
             for ch in 0..2 {
@@ -324,6 +343,13 @@ impl Feeder {
                 let _ = self.producer.push(v * self.mix.gain[ch]);
             }
             self.pushed += 1;
+        }
+        if overflowed {
+            self.sync.resync.store(true, Ordering::Relaxed);
+            // One dropout per block, and none while the output is still starting up.
+            if self.pace.playing.load(Ordering::Relaxed) {
+                self.stats.overruns.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -376,9 +402,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
     }
     let host = cpal::default_host();
     let out_dev = pick(host.output_devices()?.collect(), &cfg.output, "output")?;
-    let out_cfg = out_dev.default_output_config().context("cannot open the output device")?;
-    let out_channels = out_cfg.channels() as usize;
-    let rate = out_cfg.sample_rate();
+    let default_out_cfg = out_dev.default_output_config().context("cannot open the output device")?;
 
     // Open questions about every input first, so nothing starts if one cannot work.
     struct Opened {
@@ -386,6 +410,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         cfg: cpal::SupportedStreamConfig,
         raw_id: Option<String>,
         channels: usize,
+        rate: u32,
     }
     let mut opened = Vec::new();
     for input in &cfg.inputs {
@@ -398,14 +423,27 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
             Some((_, fmt)) => *fmt,
             None => (in_cfg.channels() as usize, in_cfg.sample_rate()),
         };
-        if in_rate != rate {
-            bail!(
-                "sample rates differ: {} runs at {} Hz, {} at {} Hz. Set them to the same rate in the OS sound settings.",
-                device_name(&dev), in_rate, device_name(&out_dev), rate
-            );
-        }
-        opened.push(Opened { dev, cfg: in_cfg, raw_id: raw.map(|r| r.0), channels });
+        opened.push(Opened { dev, cfg: in_cfg, raw_id: raw.map(|r| r.0), channels, rate: in_rate });
     }
+
+    // The inputs set the rate. If the output runs at another rate but can be opened
+    // at the inputs' rate, open it that way: virtual cables on macOS accept this and
+    // switch over. Otherwise the user has to change it in the OS sound settings.
+    let rate = opened[0].rate;
+    if let Some(other) = opened.iter().find(|o| o.rate != rate) {
+        bail!(
+            "sample rates differ: {} runs at {} Hz, {} at {} Hz. Set them to the same rate in the OS sound settings.",
+            device_name(&opened[0].dev), rate, device_name(&other.dev), other.rate
+        );
+    }
+    let out_cfg = match output_config_at(&out_dev, &default_out_cfg, rate) {
+        Some(c) => c,
+        None => bail!(
+            "sample rates differ: {} runs at {} Hz, {} at {} Hz. Set them to the same rate in the OS sound settings.",
+            device_name(&opened[0].dev), rate, device_name(&out_dev), default_out_cfg.sample_rate()
+        ),
+    };
+    let out_channels = out_cfg.channels() as usize;
 
     let in_channels: usize = opened.iter().map(|o| o.channels).sum();
     for src in &cfg.sources {
@@ -417,8 +455,12 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
     // devices, so that joined channels are averaged.
     let gain = cfg.sources.clone().map(|s| if cfg.sum || s.is_empty() { 1.0 } else { 1.0 / s.len() as f32 });
 
-    // Each buffer holds interleaved 2-channel f32, up to four times the target fill.
+    // Each buffer holds interleaved 2-channel f32. It is large enough for devices
+    // that hand over sound in big blocks; how much of it is kept filled is decided
+    // while running, see `target_fill`.
     let target_frames = ((cfg.buffer_ms / 1000.0) * rate as f32).max(64.0) as usize;
+    let capacity_frames = (target_frames * 4).max(32_768);
+    let pace = Arc::new(Pace::default());
     let frame_ns = 1e9 / rate as f64;
     let stats = Arc::new(Stats::new(in_channels));
 
@@ -443,7 +485,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
     let mut infos = Vec::new();
     let mut offset = 0;
     for o in opened {
-        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(target_frames * 2 * 4);
+        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity_frames * 2);
         let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(i64::MIN), resync: AtomicBool::new(false) });
         let local = |list: &Vec<usize>| -> Vec<usize> {
             list.iter().filter(|&&c| c >= offset && c < offset + o.channels).map(|&c| c - offset).collect()
@@ -453,6 +495,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
             producer,
             sync: sync.clone(),
             stats: stats.clone(),
+            pace: pace.clone(),
             pushed: 0,
             frame_ns,
         };
@@ -475,7 +518,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
 
     let out_stream_cfg: StreamConfig = out_cfg.clone().into();
     let output = by_format!(
-        out_cfg.sample_format(), build_output, &out_dev, out_stream_cfg, out_channels, target_frames, frame_ns, drains, stats.clone()
+        out_cfg.sample_format(), build_output, &out_dev, out_stream_cfg, out_channels, target_frames, capacity_frames, pace, frame_ns, drains, stats.clone()
     )?;
     output.play()?;
 
@@ -491,6 +534,18 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         _inputs: inputs,
         _output: output,
     })
+}
+
+/// The output's default config if it already runs at `rate`, or else a config of
+/// the same shape at `rate` if the device offers one.
+fn output_config_at(dev: &Device, default: &cpal::SupportedStreamConfig, rate: u32) -> Option<cpal::SupportedStreamConfig> {
+    if default.sample_rate() == rate {
+        return Some(default.clone());
+    }
+    dev.supported_output_configs()
+        .ok()?
+        .filter(|r| r.channels() == default.channels() && r.sample_format() == default.sample_format())
+        .find_map(|r| r.try_with_sample_rate(rate))
 }
 
 /// If the device can be opened in RAW mode, returns its endpoint ID and
@@ -567,7 +622,9 @@ fn build_output<T>(
     dev: &Device,
     cfg: StreamConfig,
     out_channels: usize,
-    target_frames: usize,
+    asked_frames: usize,
+    capacity_frames: usize,
+    pace: Arc<Pace>,
     frame_ns: f64,
     mut drains: Vec<Drain>,
     stats: Arc<Stats>,
@@ -582,6 +639,9 @@ where
     let stream = dev.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            pace.playing.store(true, Ordering::Relaxed);
+            let block = pace.block.fetch_max(data.len() / out_channels, Ordering::Relaxed).max(data.len() / out_channels);
+            let target_frames = target_fill(asked_frames, block, capacity_frames);
             // An input that dropped frames has lost its place in time: empty the
             // buffers and line them up again.
             if drains.iter().any(|d| d.sync.resync.swap(false, Ordering::Relaxed)) {
@@ -643,6 +703,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buffer_fill_follows_the_block_size_of_the_devices() {
+        // 20 ms at 48 kHz with ordinary 512-frame blocks: two blocks win narrowly.
+        assert_eq!(target_fill(960, 512, 32_768), 1024);
+        // The same at 8 kHz: 160 frames would be less than one block.
+        assert_eq!(target_fill(160, 512, 32_768), 1024);
+        // Small blocks leave the length that was asked for.
+        assert_eq!(target_fill(960, 128, 32_768), 960);
+        // Huge blocks cannot push the fill past a quarter of the buffer.
+        assert_eq!(target_fill(960, 16_384, 32_768), 8192);
+    }
+
+    #[test]
     fn parses_single_and_summed_channels() {
         assert_eq!(parse_channels("3", 4).unwrap(), vec![2]);
         assert_eq!(parse_channels("1+2", 4).unwrap(), vec![0, 1]);
@@ -661,6 +733,7 @@ mod tests {
     fn recognises_virtual_cable_playback_devices() {
         assert!(is_virtual_cable("CABLE Input(VB-Audio Virtual Cable)"));
         assert!(is_virtual_cable("BlackHole 2ch"));
+        assert!(is_virtual_cable("Channel Router"));
         assert!(!is_virtual_cable("CABLE Output(VB-Audio Virtual Cable)"));
         assert!(!is_virtual_cable("Speakers (Realtek(R) Audio)"));
     }

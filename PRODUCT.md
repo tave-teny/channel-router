@@ -48,8 +48,11 @@ RAW mode and skipping the voice processing Windows applies to microphones.
 
 - The user has an audio interface with a loopback feature, switched on.
 - A virtual audio cable must already be installed: VB-CABLE on Windows, BlackHole 2ch
-  on macOS. Channel Router does not create or install one; it detects it and points to
-  the official download.
+  on macOS. Channel Router does not install one; it detects it and points to the
+  official download.
+- On macOS the app also has its own virtual device, "Channel Router" (`driver/`). It
+  exists only while the app is open, the app prefers it over other virtual cables, and
+  a checkbox turns it off. It is not packaged yet, so users still install BlackHole.
 - Channel Router must be running and routing whenever the browser app needs the audio.
   It typically sits open beside the browser during a practice session.
 - In the browser app the user selects the virtual cable's recording end, called
@@ -75,8 +78,8 @@ Confirmed:
 - A command-line tool, `channel-router-cli`, runs the same engine and adds diagnostics.
 - The interface is English only. Documentation, code comments and commit messages are
   English.
-- Windows 11 is tested with an iRig HD X and VB-CABLE. macOS builds in CI but is not
-  yet tested on real hardware.
+- Windows 11 is tested with an iRig HD X and VB-CABLE. macOS 27 is tested with
+  BlackHole 2ch and the app's own device, but not yet with a multi-channel interface.
 - Builds are not code-signed or notarized.
 
 Terminology used with users: "audio interface", "inputs" (In 1, In 2 ...), "virtual

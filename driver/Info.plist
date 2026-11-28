@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>English</string>
+    <key>CFBundleExecutable</key>
+    <string>ChannelRouter</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.tave-teny.channel-router.driver</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Channel Router</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>@VERSION@</string>
+    <key>CFBundleVersion</key>
+    <string>@VERSION@</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <!-- The audio server loads the plug-in through this factory. The first ID is this
+         driver's own; the second is the fixed ID of the audio server plug-in type. -->
+    <key>CFPlugInFactories</key>
+    <dict>
+        <key>C55D9E73-AE74-48CB-A26F-12A8B0A37302</key>
+        <string>BlackHole_Create</string>
+    </dict>
+    <key>CFPlugInTypes</key>
+    <dict>
+        <key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+        <array>
+            <string>C55D9E73-AE74-48CB-A26F-12A8B0A37302</string>
+        </array>
+    </dict>
+</dict>
+</plist>

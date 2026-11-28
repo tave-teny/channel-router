@@ -6,6 +6,7 @@
 //! channels 1 and 2 of a virtual cable.
 
 pub mod engine;
+pub mod own_device;
 pub mod service;
 #[cfg(windows)]
 pub mod wasapi_raw;
