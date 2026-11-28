@@ -1,7 +1,8 @@
 name: Release
 
 # Pushing a tag such as v0.1.0 builds both platforms and publishes a release with
-# the zips the install scripts download.
+# the files the guide and the install scripts point to. Check the commit on the
+# `release` branch first; see ci.yml.
 on:
   push:
     tags: ["v*"]
