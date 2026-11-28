@@ -110,11 +110,12 @@ impl Drop for RawCapture {
     }
 }
 
-/// Starts RAW capture. `on_block` receives blocks of interleaved f32 samples.
-/// `on_error` is called once if the stream dies.
+/// Starts RAW capture. `on_block` receives blocks of interleaved f32 samples and the
+/// time, in ns on the system's performance counter, at which the first frame of the
+/// block was captured. `on_error` is called once if the stream dies.
 pub fn start(
     endpoint_id: &str,
-    mut on_block: impl FnMut(&[f32]) + Send + 'static,
+    mut on_block: impl FnMut(&[f32], Option<i64>) + Send + 'static,
     on_error: impl FnOnce(String) + Send + 'static,
 ) -> Result<RawCapture> {
     let id = endpoint_id.to_string();
@@ -160,13 +161,16 @@ pub fn start(
                 while capture.GetNextPacketSize()? > 0 {
                     let mut data = std::ptr::null_mut::<u8>();
                     let (mut frames, mut flags) = (0u32, 0u32);
-                    capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    // The position comes in 100 ns units and marks the first frame.
+                    let mut qpc_position = 0u64;
+                    capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc_position))?;
+                    let capture_ns = (qpc_position != 0).then(|| qpc_position as i64 * 100);
                     let n = frames as usize * channels;
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                         silence.resize(n, 0.0);
-                        on_block(&silence);
+                        on_block(&silence, capture_ns);
                     } else {
-                        on_block(std::slice::from_raw_parts(data as *const f32, n));
+                        on_block(std::slice::from_raw_parts(data as *const f32, n), capture_ns);
                     }
                     capture.ReleaseBuffer(frames)?;
                 }

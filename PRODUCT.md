@@ -65,7 +65,8 @@ Confirmed:
 - Output is fixed at two channels: channel 1 for the instrument, channel 2 for computer
   audio. Each can be fed by one or more inputs; several inputs on one channel are
   averaged.
-- One input device at a time.
+- Up to two input devices, for interfaces that appear as several devices. Devices of
+  one interface stay in step; separate hardware drifts and the app says so.
 - Per-input and per-output level meters, used to find which input carries what.
 - Settings are remembered. Optional start of routing when the app opens.
 - A command-line tool, `channel-router-cli`, runs the same engine and adds diagnostics.
@@ -80,7 +81,6 @@ cable", "browser channel" (Ch 1, Ch 2), "wire", "routing".
 
 Undecided:
 
-- Combining interfaces that Windows splits into several 2-channel devices.
 - Running in the system tray and starting with the operating system.
 - Bundling the virtual cable driver in the installer.
 

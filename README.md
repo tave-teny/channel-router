@@ -67,11 +67,12 @@ from wherever you unpack it.
 ## Use
 
 1. Open Channel Router.
-2. Choose your audio interface and the virtual cable.
+2. Under **From**, choose your audio device. Under **To**, the virtual cable is
+   picked automatically when one is installed.
 3. Check the wires. Each wire runs from an input of the interface to browser
    channel 1 or 2. To change one, click an input and then a browser channel. The
    level bars show which input carries what while you play.
-4. Press **Start routing**.
+4. Press **Start**.
 5. In the browser app, choose the virtual cable as the input device. For VB-CABLE
    this is called **CABLE Output**.
 
@@ -87,8 +88,9 @@ routing.
 
 Known limits:
 
-- One input device at a time. Interfaces that Windows splits into several 2-channel
-  devices are not combined yet.
+- Up to two input devices. Devices that belong to one piece of hardware stay in step;
+  two separate pieces of hardware drift apart over time, which matters for timing
+  measurements.
 - The interface and the virtual cable must use the same sample rate.
 - Clock drift between the interface and the virtual cable is handled by dropping a
   few old frames when the buffer fills, which can cause a rare click in long sessions.
@@ -110,7 +112,12 @@ skips that processing and delivers the real channels. No ASIO driver is needed.
 channel-router-cli list
 channel-router-cli probe --input "iRig HD X" --output "iRig HD X"
 channel-router-cli run --input "iRig HD X" --output "CABLE Input" --ch1 3 --ch2 1+2
+channel-router-cli lag --input "CABLE Output" --output "iRig HD X"
 ```
+
+`run` takes `--input2` for a second input device; its channels are numbered after the
+first device's. `lag` plays noise and reports the delay between channels 1 and 2 of
+an input, to check that the two stay in step.
 
 `probe` plays a quiet test tone on the left and then the right output channel and
 reports which input channels it returns on. Use it to find the loopback channels of

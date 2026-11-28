@@ -1,15 +1,22 @@
 //! The routing engine shared by the command-line tool and the GUI.
 //!
-//! It opens one input device and one output device, takes the chosen input channels
-//! and writes them to channels 1 and 2 of the output.
+//! It opens one or two input devices and one output device, takes the chosen input
+//! channels and writes them to channels 1 and 2 of the output.
+//!
+//! With two input devices, each one fills its own buffer and the output adds them
+//! up. The two streams start at different moments, so before playing, the output
+//! lines the buffers up by the capture time of their oldest sample.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, StreamConfig};
+
+/// How many input devices one route can combine.
+pub const MAX_INPUTS: usize = 2;
 
 /// What the engine knows about a device before opening it.
 #[derive(Clone, Debug)]
@@ -88,6 +95,19 @@ pub fn is_virtual_cable(name: &str) -> bool {
     n.contains("cable input") || n.contains("blackhole") || n.contains("vb-cable")
 }
 
+/// True when two device names look like parts of one piece of hardware. Windows
+/// names them "Part(Hardware)", for example "Analog 1/2(E2x2 OTG)" and
+/// "Loopback 1/2(E2x2 OTG)". Devices of one piece of hardware share a clock; others
+/// drift apart over time.
+pub fn same_hardware(a: &str, b: &str) -> bool {
+    fn hardware(name: &str) -> Option<&str> {
+        let open = name.rfind('(')?;
+        let close = name.rfind(')')?;
+        (close > open + 1).then(|| name[open + 1..close].trim())
+    }
+    a == b || matches!((hardware(a), hardware(b)), (Some(x), Some(y)) if x == y)
+}
+
 /// Picks a device by index or by part of its name. If several names match, reports
 /// them instead of choosing one. An exact name match always wins.
 pub fn pick(devices: Vec<Device>, key: &str, kind: &str) -> Result<Device> {
@@ -124,7 +144,7 @@ pub fn parse_channels(spec: &str, available: usize) -> Result<Vec<usize>> {
             .parse()
             .with_context(|| format!("cannot read channel spec \"{spec}\"; use e.g. 3 or 1+2"))?;
         if n == 0 || n > available {
-            bail!("there is no channel {n}; this input device has {available} channel(s)");
+            bail!("there is no channel {n}; the input has {available} channel(s)");
         }
         out.push(n - 1);
     }
@@ -165,7 +185,8 @@ impl Stats {
         }
     }
 
-    /// Peak of an input channel since the last call, as linear amplitude.
+    /// Peak of an input channel since the last call, as linear amplitude. Channels
+    /// are numbered across all input devices in order.
     pub fn take_in_peak(&self, ch: usize) -> f32 {
         self.in_peak.get(ch).map_or(0.0, |s| f32::from_bits(s.swap(0, Ordering::Relaxed)))
     }
@@ -183,12 +204,13 @@ impl Stats {
 /// What to route where.
 #[derive(Clone, Debug)]
 pub struct RouteConfig {
-    /// Input device: index, exact name or part of the name.
-    pub input: String,
+    /// One or two input devices: index, exact name or part of the name.
+    pub inputs: Vec<String>,
     /// Output device (the virtual cable): index, exact name or part of the name.
     pub output: String,
-    /// Zero-based input channels mixed into output Ch1 and Ch2. Either may be empty,
-    /// which leaves that output channel silent.
+    /// Zero-based input channels mixed into output Ch1 and Ch2, numbered across all
+    /// input devices in order. Either list may be empty, which leaves that output
+    /// channel silent.
     pub sources: [Vec<usize>; 2],
     /// Add joined channels instead of averaging them.
     pub sum: bool,
@@ -198,29 +220,31 @@ pub struct RouteConfig {
     pub no_raw: bool,
 }
 
-/// Facts about a running route, for display.
+/// One opened input device, for display.
 #[derive(Clone, Debug)]
-pub struct RouteInfo {
-    pub input_name: String,
-    pub output_name: String,
-    pub in_channels: usize,
-    pub out_channels: usize,
-    pub sample_rate: u32,
+pub struct InputInfo {
+    pub name: String,
+    pub channels: usize,
     pub raw: bool,
 }
 
-/// A running route. Dropping it stops both streams.
+/// Facts about a running route, for display.
+#[derive(Clone, Debug)]
+pub struct RouteInfo {
+    pub inputs: Vec<InputInfo>,
+    pub output_name: String,
+    /// Total input channels across all devices.
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub sample_rate: u32,
+}
+
+/// A running route. Dropping it stops all streams.
 pub struct Router {
     pub info: RouteInfo,
     pub stats: Arc<Stats>,
-    _input: Box<dyn Any>,
+    _inputs: Vec<Box<dyn Any>>,
     _output: cpal::Stream,
-}
-
-struct Mix {
-    in_channels: usize,
-    src: [Vec<usize>; 2],
-    gain: [f32; 2],
 }
 
 /// Channel count and sample rate the router would see on this input, without
@@ -235,46 +259,168 @@ pub fn input_format(input: &str, no_raw: bool) -> Result<(usize, u32, bool)> {
     })
 }
 
-pub fn start(cfg: &RouteConfig) -> Result<Router> {
-    let host = cpal::default_host();
-    let in_dev = pick(host.input_devices()?.collect(), &cfg.input, "input")?;
-    let out_dev = pick(host.output_devices()?.collect(), &cfg.output, "output")?;
+/// The part of the mix that one input device contributes.
+struct DeviceMix {
+    channels: usize,
+    /// Index of this device's first channel in the route-wide numbering.
+    offset: usize,
+    /// Local channels feeding output Ch1 and Ch2.
+    src: [Vec<usize>; 2],
+    gain: [f32; 2],
+}
 
-    let in_cfg = in_dev.default_input_config().context("cannot open the input device")?;
-    let out_cfg = out_dev.default_output_config().context("cannot open the output device")?;
-    let out_channels = out_cfg.channels() as usize;
+/// Shared between one input stream and the output, to line the streams up in time.
+struct Sync {
+    /// Capture time, in ns, that frame number 0 of this stream would have had.
+    /// `i64::MIN` until the first block with a timestamp arrives.
+    anchor_ns: AtomicI64,
+    /// Set by the input when it had to drop frames, so the output realigns.
+    resync: AtomicBool,
+}
 
-    // Windows opens the input in RAW mode by default. Its channel count and sample rate
-    // can differ from the default mode.
-    let raw_id = raw_endpoint(&in_dev, cfg.no_raw);
-    let (in_channels, rate) = match &raw_id {
-        Some((_, fmt)) => *fmt,
-        None => (in_cfg.channels() as usize, in_cfg.sample_rate()),
-    };
+/// The writing end of one input device's buffer.
+struct Feeder {
+    mix: DeviceMix,
+    producer: rtrb::Producer<f32>,
+    sync: Arc<Sync>,
+    stats: Arc<Stats>,
+    /// Frames written so far.
+    pushed: u64,
+    frame_ns: f64,
+}
 
-    if out_cfg.sample_rate() != rate {
-        bail!(
-            "sample rates differ: input {} Hz, output {} Hz. Set both devices to the same rate in the OS sound settings.",
-            rate,
-            out_cfg.sample_rate()
-        );
+impl Feeder {
+    /// Takes the chosen channels out of an input block, mixes them down to this
+    /// device's share of the two output channels and pushes that into the buffer.
+    /// `capture_ns` is when the first frame of the block was captured.
+    fn feed<T>(&mut self, data: &[T], capture_ns: Option<i64>)
+    where
+        T: Copy,
+        f32: FromSample<T>,
+    {
+        if let Some(t) = capture_ns {
+            let anchor = t - (self.pushed as f64 * self.frame_ns) as i64;
+            let old = self.sync.anchor_ns.load(Ordering::Relaxed);
+            // Smooth out jitter between blocks, but follow a real jump at once.
+            let next = if old == i64::MIN || (anchor - old).abs() > 5_000_000 { anchor } else { old + (anchor - old) / 8 };
+            self.sync.anchor_ns.store(next, Ordering::Relaxed);
+        }
+        for frame in data.chunks_exact(self.mix.channels) {
+            for (c, &s) in frame.iter().enumerate() {
+                Stats::note(&self.stats.in_peak[self.mix.offset + c], f32::from_sample_(s));
+            }
+            // Push only when a whole frame (two samples) fits, so left and right never
+            // get out of step.
+            if self.producer.slots() < 2 {
+                self.stats.overruns.fetch_add(1, Ordering::Relaxed);
+                self.sync.resync.store(true, Ordering::Relaxed);
+                continue;
+            }
+            for ch in 0..2 {
+                let mut v = 0.0f32;
+                for &c in &self.mix.src[ch] {
+                    v += f32::from_sample_(frame[c]);
+                }
+                let _ = self.producer.push(v * self.mix.gain[ch]);
+            }
+            self.pushed += 1;
+        }
     }
-    for src in &cfg.sources {
-        if let Some(&c) = src.iter().find(|&&c| c >= in_channels) {
-            bail!("there is no channel {}; this input device has {in_channels} channel(s)", c + 1);
+}
+
+/// The reading end of one input device's buffer.
+struct Drain {
+    consumer: rtrb::Consumer<f32>,
+    sync: Arc<Sync>,
+    /// Frames read so far.
+    popped: u64,
+}
+
+impl Drain {
+    fn frames(&self) -> usize {
+        self.consumer.slots() / 2
+    }
+
+    fn skip(&mut self, frames: usize) {
+        for _ in 0..frames.min(self.frames()) {
+            let _ = self.consumer.pop();
+            let _ = self.consumer.pop();
+            self.popped += 1;
         }
     }
 
+    /// Capture time of the oldest frame still in the buffer.
+    fn head_ns(&self, frame_ns: f64) -> Option<i64> {
+        let anchor = self.sync.anchor_ns.load(Ordering::Relaxed);
+        (anchor != i64::MIN).then(|| anchor + (self.popped as f64 * frame_ns) as i64)
+    }
+}
+
+/// Drops frames from the buffers that start earlier, so every buffer's oldest frame
+/// was captured at the same moment.
+fn align(drains: &mut [Drain], frame_ns: f64) {
+    let heads: Vec<Option<i64>> = drains.iter().map(|d| d.head_ns(frame_ns)).collect();
+    let Some(latest) = heads.iter().flatten().copied().max() else { return };
+    for (drain, head) in drains.iter_mut().zip(heads) {
+        if let Some(head) = head {
+            let behind = ((latest - head) as f64 / frame_ns).round() as usize;
+            // Keep at least one frame so the stream can play right away.
+            drain.skip(behind.min(drain.frames().saturating_sub(1)));
+        }
+    }
+}
+
+pub fn start(cfg: &RouteConfig) -> Result<Router> {
+    if cfg.inputs.is_empty() || cfg.inputs.len() > MAX_INPUTS {
+        bail!("a route needs one or two input devices");
+    }
+    let host = cpal::default_host();
+    let out_dev = pick(host.output_devices()?.collect(), &cfg.output, "output")?;
+    let out_cfg = out_dev.default_output_config().context("cannot open the output device")?;
+    let out_channels = out_cfg.channels() as usize;
+    let rate = out_cfg.sample_rate();
+
+    // Open questions about every input first, so nothing starts if one cannot work.
+    struct Opened {
+        dev: Device,
+        cfg: cpal::SupportedStreamConfig,
+        raw_id: Option<String>,
+        channels: usize,
+    }
+    let mut opened = Vec::new();
+    for input in &cfg.inputs {
+        let dev = pick(host.input_devices()?.collect(), input, "input")?;
+        let in_cfg = dev.default_input_config().with_context(|| format!("cannot open {}", device_name(&dev)))?;
+        // Windows opens inputs in RAW mode by default. The channel count and sample
+        // rate can differ from the default mode.
+        let raw = raw_endpoint(&dev, cfg.no_raw);
+        let (channels, in_rate) = match &raw {
+            Some((_, fmt)) => *fmt,
+            None => (in_cfg.channels() as usize, in_cfg.sample_rate()),
+        };
+        if in_rate != rate {
+            bail!(
+                "sample rates differ: {} runs at {} Hz, {} at {} Hz. Set them to the same rate in the OS sound settings.",
+                device_name(&dev), in_rate, device_name(&out_dev), rate
+            );
+        }
+        opened.push(Opened { dev, cfg: in_cfg, raw_id: raw.map(|r| r.0), channels });
+    }
+
+    let in_channels: usize = opened.iter().map(|o| o.channels).sum();
+    for src in &cfg.sources {
+        if let Some(&c) = src.iter().find(|&&c| c >= in_channels) {
+            bail!("there is no channel {}; the input has {in_channels} channel(s)", c + 1);
+        }
+    }
+    // The gain depends on how many inputs feed an output channel in total, across
+    // devices, so that joined channels are averaged.
     let gain = cfg.sources.clone().map(|s| if cfg.sum || s.is_empty() { 1.0 } else { 1.0 / s.len() as f32 });
-    let mix = Mix { in_channels, src: cfg.sources.clone(), gain };
 
-    // The ring buffer holds interleaved 2-channel f32, up to four times the target fill.
+    // Each buffer holds interleaved 2-channel f32, up to four times the target fill.
     let target_frames = ((cfg.buffer_ms / 1000.0) * rate as f32).max(64.0) as usize;
-    let (producer, consumer) = rtrb::RingBuffer::<f32>::new(target_frames * 2 * 4);
+    let frame_ns = 1e9 / rate as f64;
     let stats = Arc::new(Stats::new(in_channels));
-
-    let in_stream_cfg: StreamConfig = in_cfg.clone().into();
-    let out_stream_cfg: StreamConfig = out_cfg.clone().into();
 
     macro_rules! by_format {
         ($fmt:expr, $f:ident, $($arg:expr),*) => {
@@ -292,33 +438,57 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         };
     }
 
-    // There are two kinds of input stream, so keep whichever one in a box that only
-    // has to stay alive.
-    let raw = raw_id.is_some();
-    let input: Box<dyn Any> = match raw_id {
-        Some((id, _)) => start_raw_input(&id, mix, producer, stats.clone())?,
-        None => {
-            let s = by_format!(in_cfg.sample_format(), build_input, &in_dev, in_stream_cfg, mix, producer, stats.clone())?;
-            s.play()?;
-            Box::new(s)
-        }
-    };
+    let mut inputs: Vec<Box<dyn Any>> = Vec::new();
+    let mut drains = Vec::new();
+    let mut infos = Vec::new();
+    let mut offset = 0;
+    for o in opened {
+        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(target_frames * 2 * 4);
+        let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(i64::MIN), resync: AtomicBool::new(false) });
+        let local = |list: &Vec<usize>| -> Vec<usize> {
+            list.iter().filter(|&&c| c >= offset && c < offset + o.channels).map(|&c| c - offset).collect()
+        };
+        let feeder = Feeder {
+            mix: DeviceMix { channels: o.channels, offset, src: [local(&cfg.sources[0]), local(&cfg.sources[1])], gain },
+            producer,
+            sync: sync.clone(),
+            stats: stats.clone(),
+            pushed: 0,
+            frame_ns,
+        };
+        drains.push(Drain { consumer, sync, popped: 0 });
+        infos.push(InputInfo { name: device_name(&o.dev), channels: o.channels, raw: o.raw_id.is_some() });
+
+        // There are two kinds of input stream, so keep whichever one in a box that
+        // only has to stay alive.
+        inputs.push(match o.raw_id {
+            Some(id) => start_raw_input(&id, feeder)?,
+            None => {
+                let stream_cfg: StreamConfig = o.cfg.clone().into();
+                let s = by_format!(o.cfg.sample_format(), build_input, &o.dev, stream_cfg, feeder)?;
+                s.play()?;
+                Box::new(s)
+            }
+        });
+        offset += o.channels;
+    }
+
+    let out_stream_cfg: StreamConfig = out_cfg.clone().into();
     let output = by_format!(
-        out_cfg.sample_format(), build_output, &out_dev, out_stream_cfg, out_channels, target_frames, consumer, stats.clone()
+        out_cfg.sample_format(), build_output, &out_dev, out_stream_cfg, out_channels, target_frames, frame_ns, drains, stats.clone()
     )?;
     output.play()?;
 
     Ok(Router {
         info: RouteInfo {
-            input_name: device_name(&in_dev),
+            inputs: infos,
             output_name: device_name(&out_dev),
             in_channels,
             out_channels,
             sample_rate: rate,
-            raw,
         },
         stats,
-        _input: input,
+        _inputs: inputs,
         _output: output,
     })
 }
@@ -340,16 +510,11 @@ pub fn raw_endpoint(_dev: &Device, _no_raw: bool) -> Option<(String, (usize, u32
     None
 }
 
-fn start_raw_input(
-    id: &str,
-    mix: Mix,
-    mut producer: rtrb::Producer<f32>,
-    stats: Arc<Stats>,
-) -> Result<Box<dyn Any>> {
-    let err_stats = stats.clone();
+fn start_raw_input(id: &str, mut feeder: Feeder) -> Result<Box<dyn Any>> {
+    let err_stats = feeder.stats.clone();
     raw_blocks(
         id,
-        move |data: &[f32]| route_block(data, &mix, &mut producer, &stats),
+        move |data: &[f32], capture_ns: Option<i64>| feeder.feed(data, capture_ns),
         move |e| {
             err_stats.stream_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("input stream error: {e}");
@@ -357,11 +522,12 @@ fn start_raw_input(
     )
 }
 
-/// Starts RAW capture and returns it in a box that only has to stay alive.
+/// Starts RAW capture and returns it in a box that only has to stay alive. The
+/// callback gets each block and the time its first frame was captured.
 #[cfg(windows)]
 pub fn raw_blocks(
     id: &str,
-    on_block: impl FnMut(&[f32]) + Send + 'static,
+    on_block: impl FnMut(&[f32], Option<i64>) + Send + 'static,
     on_error: impl FnOnce(String) + Send + 'static,
 ) -> Result<Box<dyn Any>> {
     Ok(Box::new(crate::wasapi_raw::start(id, on_block, on_error)?))
@@ -370,56 +536,24 @@ pub fn raw_blocks(
 #[cfg(not(windows))]
 pub fn raw_blocks(
     _id: &str,
-    _on_block: impl FnMut(&[f32]) + Send + 'static,
+    _on_block: impl FnMut(&[f32], Option<i64>) + Send + 'static,
     _on_error: impl FnOnce(String) + Send + 'static,
 ) -> Result<Box<dyn Any>> {
     bail!("RAW mode is only used on Windows")
 }
 
-/// Takes the chosen channels out of an input block, mixes them down to two channels
-/// and pushes them into the ring buffer.
-fn route_block<T>(data: &[T], mix: &Mix, producer: &mut rtrb::Producer<f32>, stats: &Stats)
-where
-    T: Copy,
-    f32: FromSample<T>,
-{
-    for frame in data.chunks_exact(mix.in_channels) {
-        for (c, &s) in frame.iter().enumerate() {
-            Stats::note(&stats.in_peak[c], f32::from_sample_(s));
-        }
-        // Push only when a whole frame (two samples) fits, so left and right never
-        // get out of step.
-        if producer.slots() < 2 {
-            stats.overruns.fetch_add(1, Ordering::Relaxed);
-            continue;
-        }
-        for ch in 0..2 {
-            let mut v = 0.0f32;
-            for &c in &mix.src[ch] {
-                v += f32::from_sample_(frame[c]);
-            }
-            v *= mix.gain[ch];
-            Stats::note(&stats.out_peak[ch], v);
-            let _ = producer.push(v);
-        }
-    }
-}
-
-fn build_input<T>(
-    dev: &Device,
-    cfg: StreamConfig,
-    mix: Mix,
-    mut producer: rtrb::Producer<f32>,
-    stats: Arc<Stats>,
-) -> Result<cpal::Stream>
+fn build_input<T>(dev: &Device, cfg: StreamConfig, mut feeder: Feeder) -> Result<cpal::Stream>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    let err_stats = stats.clone();
+    let err_stats = feeder.stats.clone();
     let stream = dev.build_input_stream(
         cfg,
-        move |data: &[T], _: &cpal::InputCallbackInfo| route_block(data, &mix, &mut producer, &stats),
+        move |data: &[T], info: &cpal::InputCallbackInfo| {
+            let capture_ns = i64::try_from(info.timestamp().capture.as_nanos()).ok();
+            feeder.feed(data, capture_ns)
+        },
         move |e| {
             err_stats.stream_errors.fetch_add(1, Ordering::Relaxed);
             eprintln!("input stream error: {e}");
@@ -434,40 +568,57 @@ fn build_output<T>(
     cfg: StreamConfig,
     out_channels: usize,
     target_frames: usize,
-    mut consumer: rtrb::Consumer<f32>,
+    frame_ns: f64,
+    mut drains: Vec<Drain>,
     stats: Arc<Stats>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
 {
     let err_stats = stats.clone();
-    // Output silence until the buffer reaches the target fill. Refill after it runs dry.
+    // Output silence until every buffer reaches the target fill. Refill after one
+    // runs dry.
     let mut priming = true;
     let stream = dev.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            if priming && consumer.slots() >= target_frames * 2 {
+            // An input that dropped frames has lost its place in time: empty the
+            // buffers and line them up again.
+            if drains.iter().any(|d| d.sync.resync.swap(false, Ordering::Relaxed)) {
+                for d in drains.iter_mut() {
+                    let all = d.frames();
+                    d.skip(all);
+                }
+                priming = true;
+            }
+            if priming && drains.iter().all(|d| d.frames() >= target_frames) {
+                align(&mut drains, frame_ns);
                 priming = false;
             }
-            // If the output clock runs slow and the buffer piles up, drop the oldest
-            // frames so latency does not grow.
-            if !priming && consumer.slots() > target_frames * 2 * 3 {
-                while consumer.slots() > target_frames * 2 {
-                    let _ = consumer.pop();
-                    let _ = consumer.pop();
+            // If the output clock runs slow and the buffers pile up, drop the oldest
+            // frames from all of them alike, so latency does not grow.
+            let least = drains.iter().map(Drain::frames).min().unwrap_or(0);
+            if !priming && least > target_frames * 3 {
+                for d in drains.iter_mut() {
+                    d.skip(least - target_frames);
                 }
                 stats.overruns.fetch_add(1, Ordering::Relaxed);
             }
             for frame in data.chunks_exact_mut(out_channels) {
-                let (l, r) = if priming || consumer.slots() < 2 {
-                    if !priming {
-                        priming = true;
-                        stats.underruns.fetch_add(1, Ordering::Relaxed);
+                let (mut l, mut r) = (0.0f32, 0.0f32);
+                if !priming && drains.iter().any(|d| d.frames() == 0) {
+                    priming = true;
+                    stats.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                if !priming {
+                    for d in drains.iter_mut() {
+                        l += d.consumer.pop().unwrap_or(0.0);
+                        r += d.consumer.pop().unwrap_or(0.0);
+                        d.popped += 1;
                     }
-                    (0.0, 0.0)
-                } else {
-                    (consumer.pop().unwrap_or(0.0), consumer.pop().unwrap_or(0.0))
-                };
+                }
+                Stats::note(&stats.out_peak[0], l);
+                Stats::note(&stats.out_peak[1], r);
                 for (i, s) in frame.iter_mut().enumerate() {
                     *s = T::from_sample_(match i {
                         0 => l,
@@ -489,7 +640,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{is_virtual_cable, parse_channels};
+    use super::*;
 
     #[test]
     fn parses_single_and_summed_channels() {
@@ -512,5 +663,58 @@ mod tests {
         assert!(is_virtual_cable("BlackHole 2ch"));
         assert!(!is_virtual_cable("CABLE Output(VB-Audio Virtual Cable)"));
         assert!(!is_virtual_cable("Speakers (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn recognises_parts_of_one_piece_of_hardware() {
+        assert!(same_hardware("Analog 1/2(2- E2x2 OTG)", "Loopback 1/2(2- E2x2 OTG)"));
+        assert!(same_hardware("BlackHole 2ch", "BlackHole 2ch"));
+        assert!(!same_hardware("Analog 1/2(2- E2x2 OTG)", "Microphone(iRig HD X)"));
+        assert!(!same_hardware("Scarlett 2i2", "MacBook Pro Microphone"));
+    }
+
+    /// Builds the two ends of one device's buffer, with `frames` frames already in
+    /// it, the first of which was captured at `first_ns`. Every sample holds its own
+    /// frame number so a test can see which frame comes out.
+    fn filled(frames: usize, first_ns: i64, frame_ns: f64) -> Drain {
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(frames * 2 + 8);
+        for n in 0..frames {
+            producer.push(n as f32).unwrap();
+            producer.push(n as f32).unwrap();
+        }
+        let _ = frame_ns;
+        let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(first_ns), resync: AtomicBool::new(false) });
+        Drain { consumer, sync, popped: 0 }
+    }
+
+    #[test]
+    fn aligning_drops_the_frames_the_earlier_stream_captured_first() {
+        let frame_ns = 1e9 / 48_000.0;
+        // The second stream started 100 frames after the first.
+        let later = (100.0 * frame_ns) as i64;
+        let mut drains = vec![filled(960, 0, frame_ns), filled(960, later, frame_ns)];
+        align(&mut drains, frame_ns);
+        // The first stream skipped its first 100 frames; the second kept everything.
+        assert_eq!(drains[0].consumer.pop().unwrap(), 100.0);
+        assert_eq!(drains[1].consumer.pop().unwrap(), 0.0);
+        let heads: Vec<i64> = drains.iter().map(|d| d.head_ns(frame_ns).unwrap()).collect();
+        assert!((heads[0] - heads[1]).abs() < frame_ns as i64);
+    }
+
+    #[test]
+    fn aligning_a_single_stream_changes_nothing() {
+        let frame_ns = 1e9 / 48_000.0;
+        let mut drains = vec![filled(480, 12_345, frame_ns)];
+        align(&mut drains, frame_ns);
+        assert_eq!(drains[0].frames(), 480);
+    }
+
+    #[test]
+    fn streams_without_timestamps_are_left_alone() {
+        let frame_ns = 1e9 / 48_000.0;
+        let mut drains = vec![filled(480, i64::MIN, frame_ns), filled(480, i64::MIN, frame_ns)];
+        align(&mut drains, frame_ns);
+        assert_eq!(drains[0].frames(), 480);
+        assert_eq!(drains[1].frames(), 480);
     }
 }

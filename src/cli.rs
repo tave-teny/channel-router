@@ -36,11 +36,26 @@ enum Cmd {
         #[arg(long)]
         no_raw: bool,
     },
+    /// Play noise on an output and measure the delay between Ch1 and Ch2 of an input
+    Lag {
+        /// Device to record from: index from `list`, or part of its name
+        #[arg(short, long)]
+        input: String,
+        /// Device that plays the noise: index from `list`, or part of its name
+        #[arg(short, long)]
+        output: String,
+        /// Noise level in dBFS
+        #[arg(long, default_value_t = -30.0, allow_hyphen_values = true)]
+        level_db: f32,
+    },
     /// Start routing (stop with Ctrl+C)
     Run {
         /// Input device: index from `list`, or part of its name
         #[arg(short, long)]
         input: String,
+        /// A second input device. Its channels are numbered after the first one's
+        #[arg(long)]
+        input2: Option<String>,
         /// Output device (the virtual cable): index from `list`, or part of its name
         #[arg(short, long)]
         output: String,
@@ -70,8 +85,10 @@ fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::List => list(),
         Cmd::Probe { input, output, level_db, no_raw } => probe(&input, &output, level_db, no_raw),
-        Cmd::Run { input, output, ch1, ch2, sum, buffer_ms, no_raw, seconds } => {
-            run(input, output, &ch1, &ch2, sum, buffer_ms, no_raw, seconds)
+        Cmd::Lag { input, output, level_db } => lag(&input, &output, level_db),
+        Cmd::Run { input, input2, output, ch1, ch2, sum, buffer_ms, no_raw, seconds } => {
+            let inputs: Vec<String> = std::iter::once(input).chain(input2).collect();
+            run(inputs, output, &ch1, &ch2, sum, buffer_ms, no_raw, seconds)
         }
     }
 }
@@ -101,7 +118,7 @@ fn list() -> Result<()> {
 }
 
 fn run(
-    input: String,
+    inputs: Vec<String>,
     output: String,
     ch1: &str,
     ch2: &str,
@@ -110,14 +127,21 @@ fn run(
     no_raw: bool,
     seconds: Option<u64>,
 ) -> Result<()> {
-    let (in_channels, _, _) = engine::input_format(&input, no_raw)?;
+    let mut in_channels = 0;
+    for input in &inputs {
+        in_channels += engine::input_format(input, no_raw)?.0;
+    }
     let sources = [engine::parse_channels(ch1, in_channels)?, engine::parse_channels(ch2, in_channels)?];
-    let router = engine::start(&RouteConfig { input, output, sources: sources.clone(), sum, buffer_ms, no_raw })?;
+    let router = engine::start(&RouteConfig { inputs, output, sources: sources.clone(), sum, buffer_ms, no_raw })?;
 
     let info = &router.info;
     let show = |s: &Vec<usize>| s.iter().map(|c| format!("Ch{}", c + 1)).collect::<Vec<_>>().join("+");
-    let mode = if info.raw { ", RAW" } else { "" };
-    println!("Input:   {} ({} ch, {} Hz{mode})", info.input_name, info.in_channels, info.sample_rate);
+    let mut first = 1;
+    for input in &info.inputs {
+        let mode = if input.raw { ", RAW" } else { "" };
+        println!("Input:   {} (Ch{}-{}, {} Hz{mode})", input.name, first, first + input.channels - 1, info.sample_rate);
+        first += input.channels;
+    }
     println!("Output:  {} ({} ch)", info.output_name, info.out_channels);
     println!("Mapping: {} -> output Ch1,  {} -> output Ch2", show(&sources[0]), show(&sources[1]));
     println!("Routing. Press Ctrl+C to stop.");
@@ -187,7 +211,7 @@ fn probe(input: &str, output: &str, level_db: f32, no_raw: bool) -> Result<()> {
         Arc::new(Mutex::new(vec![vec![Vec::new(); in_channels]; PROBE_PHASES.len()]));
 
     let (p_in, cap) = (phase.clone(), captured.clone());
-    let collect = move |data: &[f32]| {
+    let collect = move |data: &[f32], _capture_ns: Option<i64>| {
         let ph = p_in.load(Ordering::Relaxed);
         if ph >= PROBE_PHASES.len() {
             return;
@@ -204,7 +228,7 @@ fn probe(input: &str, output: &str, level_db: f32, no_raw: bool) -> Result<()> {
         None => {
             let s = in_dev.build_input_stream(
                 in_cfg.clone().into(),
-                move |data: &[f32], _: &cpal::InputCallbackInfo| collect(data),
+                move |data: &[f32], _: &cpal::InputCallbackInfo| collect(data, None),
                 |e| eprintln!("input stream error: {e}"),
                 None,
             )?;
@@ -254,6 +278,98 @@ fn probe(input: &str, output: &str, level_db: f32, no_raw: bool) -> Result<()> {
             })
             .collect();
         println!("  {name:<24} {}", cols.join("   "));
+    }
+    Ok(())
+}
+
+/// Plays white noise on both channels of `output`, records `input` for two seconds
+/// and reports by how many samples its Ch2 trails its Ch1. Zero means the two
+/// channels are in step.
+fn lag(input: &str, output: &str, level_db: f32) -> Result<()> {
+    let host = cpal::default_host();
+    let in_dev = engine::pick(host.input_devices()?.collect(), input, "input")?;
+    let out_dev = engine::pick(host.output_devices()?.collect(), output, "output")?;
+    let in_cfg = in_dev.default_input_config().context("cannot open the input device")?;
+    let out_cfg = out_dev.default_output_config().context("cannot open the output device")?;
+    if in_cfg.sample_format() != SampleFormat::F32 || out_cfg.sample_format() != SampleFormat::F32 {
+        bail!("lag only handles f32 devices for now");
+    }
+    let in_channels = in_cfg.channels() as usize;
+    if in_channels < 2 {
+        bail!("the input needs two channels to compare");
+    }
+    let rate = in_cfg.sample_rate() as usize;
+    let amp = 10f32.powf(level_db / 20.0);
+
+    let captured: Arc<Mutex<[Vec<f32>; 2]>> = Arc::new(Mutex::new([Vec::new(), Vec::new()]));
+    let cap = captured.clone();
+    let in_stream = in_dev.build_input_stream(
+        in_cfg.clone().into(),
+        move |data: &[f32], _: &cpal::InputCallbackInfo| {
+            let mut cap = cap.lock().unwrap();
+            for frame in data.chunks_exact(in_channels) {
+                cap[0].push(frame[0]);
+                cap[1].push(frame[1]);
+            }
+        },
+        |e| eprintln!("input stream error: {e}"),
+        None,
+    )?;
+    let out_channels = out_cfg.channels() as usize;
+    let mut seed = 0x2545_f491u32;
+    let out_stream = out_dev.build_output_stream(
+        out_cfg.clone().into(),
+        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            for frame in data.chunks_exact_mut(out_channels) {
+                // xorshift noise: every sample differs, so only one delay lines up.
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let s = amp * (seed as f32 / u32::MAX as f32 * 2.0 - 1.0);
+                frame.iter_mut().for_each(|o| *o = s);
+            }
+        },
+        |e| eprintln!("output stream error: {e}"),
+        None,
+    )?;
+    in_stream.play()?;
+    out_stream.play()?;
+    std::thread::sleep(Duration::from_millis(2600));
+    drop(out_stream);
+    drop(in_stream);
+
+    let cap = captured.lock().unwrap();
+    let skip = rate / 2;
+    let len = rate;
+    if cap[0].len() < skip + len + rate / 10 {
+        bail!("too little audio was recorded");
+    }
+    let (a, b) = (&cap[0][skip..], &cap[1][skip..]);
+    let level = |s: &[f32]| engine::to_db((s[..len].iter().map(|v| v * v).sum::<f32>() / len as f32).sqrt());
+    println!("Level  Ch1 {:.1} dB   Ch2 {:.1} dB", level(a), level(b));
+
+    // Search +/- 50 ms for the shift of Ch2 that best matches Ch1.
+    let reach = (rate / 20) as isize;
+    let mut best = (0isize, f64::MIN);
+    for shift in -reach..=reach {
+        let mut sum = 0.0f64;
+        for n in reach as usize..len - reach as usize {
+            sum += a[n] as f64 * b[(n as isize + shift) as usize] as f64;
+        }
+        if sum > best.1 {
+            best = (shift, sum);
+        }
+    }
+    let energy: f64 = a[reach as usize..len - reach as usize].iter().map(|v| (*v as f64).powi(2)).sum();
+    let match_quality = if energy > 0.0 { best.1 / energy } else { 0.0 };
+    println!(
+        "Ch2 trails Ch1 by {} samples ({:.2} ms), match {:.2}",
+        best.0,
+        best.0 as f64 * 1000.0 / rate as f64,
+        match_quality
+    );
+    if match_quality < 0.3 {
+        println!("The match is weak: the two channels may not carry the same sound.");
     }
     Ok(())
 }

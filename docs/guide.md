@@ -77,11 +77,12 @@ The interface and VB-CABLE must use the same sample rate.
 
 1. Switch loopback on at your interface.
 2. Open Channel Router.
-3. **Audio interface:** choose your interface.
-4. **Virtual cable:** choose **CABLE Input**.
+3. **From:** choose your audio device.
+4. **To:** VB-CABLE is picked automatically and marked "Recommended". If it is not,
+   choose **CABLE Input**.
 5. Check the wires as described in
    [Finding the right channels](#finding-the-right-channels).
-6. Press **Start routing**.
+6. Press **Start**.
 
 ### 5. Use it in the browser
 
@@ -125,9 +126,10 @@ sample rate.
 
 1. Switch loopback on at your interface.
 2. Open Channel Router.
-3. **Audio interface:** choose your interface.
-4. **Virtual cable:** choose **BlackHole 2ch**.
-5. Check the wires and press **Start routing**.
+3. **From:** choose your audio device.
+4. **To:** BlackHole is picked automatically and marked "Recommended". If it is not,
+   choose **BlackHole 2ch**.
+5. Check the wires and press **Start**.
 
 ### 5. Use it in the browser
 
@@ -135,9 +137,9 @@ In the browser app, choose **BlackHole 2ch** as the input device.
 
 ## Finding the right channels
 
-The window shows the signal path from left to right. The inputs of your interface
-are on the left, the two channels the browser will hear are in the middle, and each
-connection is drawn as a wire:
+The window shows the signal path from left to right. Sound comes in on the left, from
+the inputs of your interface. It goes out on the right, to the two channels the
+browser will hear. Each connection is drawn as a wire with an arrow:
 
 - **Ch 1 (instrument):** wire the input your instrument arrives on to it.
 - **Ch 2 (computer audio):** wire the loopback inputs to it. If two inputs go to the
@@ -147,7 +149,7 @@ To change a wire, click an input and then click **Ch 1** or **Ch 2**. Clicking t
 channel an input is already wired to disconnects it. An input feeds one browser
 channel at a time.
 
-To see which input is which, press **Start routing** and watch the level bars next
+To see which input is which, press **Start** and watch the level bars next
 to the inputs:
 
 - Play your instrument. The bar that moves is the instrument input.
@@ -158,11 +160,22 @@ For an iRig HD X with loopback on, the instrument is input 3 and loopback is inp
 1 and 2. Channel Router picks that mapping by default for any interface with three or
 more inputs.
 
+### When the instrument and the computer audio are on different devices
+
+Some interfaces appear on Windows as several 2-channel devices, for example
+"Analog 1/2" and "Loopback 1/2". Choose the one with your instrument under **From**,
+then click **Add a second device** and choose the one with the computer audio. The
+inputs of the second device appear below the first, and you wire them the same way.
+
+The two devices are lined up in time when routing starts. Devices that belong to the
+same interface stay lined up. If you combine two separate pieces of hardware, the app
+warns you: their clocks differ, so the timing between them slowly drifts.
+
 ## Troubleshooting
 
 **"A virtual audio cable is needed"**
 No virtual cable was found. Install VB-CABLE (Windows) or BlackHole 2ch (macOS), then
-press **Refresh devices**.
+press **Refresh**.
 
 **"Could not start: sample rates differ"**
 Set the interface and the virtual cable to the same sample rate. See step 3 for your

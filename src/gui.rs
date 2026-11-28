@@ -16,26 +16,60 @@ const VB_CABLE_URL: &str = "https://vb-audio.com/Cable/";
 const BLACKHOLE_URL: &str = "https://existential.audio/blackhole/";
 const GUIDE_URL: &str = "https://github.com/tave-teny/channel-router/blob/main/docs/guide.md";
 
-/// What each browser channel is for, in the order the browser sees them.
-const BROWSER_CHANNELS: [(&str, &str); 2] = [("Ch 1", "instrument"), ("Ch 2", "computer audio")];
-/// Wire colors per browser channel: amber for the instrument, blue for computer audio.
-const WIRE_COLORS: [Color32; 2] = [Color32::from_rgb(214, 132, 28), Color32::from_rgb(52, 120, 200)];
-const METER_GREEN: Color32 = Color32::from_rgb(70, 170, 100);
-const START_GREEN: Color32 = Color32::from_rgb(40, 128, 82);
+/// The app's own dark theme. It does not follow the system theme.
+mod theme {
+    use eframe::egui::Color32;
 
-const ROW_HEIGHT: f32 = 34.0;
+    /// Window background.
+    pub const GROUND: Color32 = Color32::from_rgb(0x1d, 0x1f, 0x23);
+    /// Buttons, selectors and other raised controls.
+    pub const SURFACE: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x34);
+    pub const SURFACE_HOVER: Color32 = Color32::from_rgb(0x34, 0x38, 0x41);
+    /// The recessed patch area.
+    pub const WELL: Color32 = Color32::from_rgb(0x14, 0x15, 0x18);
+    /// The empty part of a level bar.
+    pub const TROUGH: Color32 = Color32::from_rgb(0x2a, 0x2d, 0x34);
+    pub const EDGE: Color32 = Color32::from_rgb(0x3a, 0x3e, 0x48);
+    pub const TEXT: Color32 = Color32::from_rgb(0xe8, 0xea, 0xee);
+    /// Secondary text: about 6:1 against the ground, 7:1 against the well.
+    pub const MUTED: Color32 = Color32::from_rgb(0x9c, 0xa3, 0xaf);
+    /// Unused connection points.
+    pub const IDLE: Color32 = Color32::from_rgb(0x5b, 0x61, 0x6d);
+    /// The one accent: levels, the running state and the main action.
+    pub const GREEN: Color32 = Color32::from_rgb(0x3e, 0xcf, 0x8e);
+    pub const ON_GREEN: Color32 = Color32::from_rgb(0x0c, 0x1f, 0x16);
+    pub const RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
+    pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xa9, 0x3b);
+    pub const BLUE: Color32 = Color32::from_rgb(0x5a, 0xa9, 0xff);
+}
+
+/// What each browser channel is for, in the order the browser sees them.
+const BROWSER_CHANNELS: [(&str, &str); 2] = [("Ch 1", "Instrument"), ("Ch 2", "Computer audio")];
+/// Wire colors per browser channel: amber for the instrument, blue for computer audio.
+const WIRE_COLORS: [Color32; 2] = [theme::AMBER, theme::BLUE];
+
+const ROW_HEIGHT: f32 = 36.0;
+/// Height of the caption line at the top of the patch area.
+const CAPTION_H: f32 = 26.0;
+/// Height of the line that names the second device between the two groups of inputs.
+const GROUP_H: f32 = 24.0;
 /// Horizontal layout of the patch area, measured from its left edge.
-const IN_METER_X: f32 = 48.0;
-const IN_METER_W: f32 = 96.0;
-const IN_DOT_X: f32 = 166.0;
-const OUT_METER_W: f32 = 96.0;
-/// Width reserved on the right for the browser instruction.
-const BROWSER_W: f32 = 190.0;
+const PAD: f32 = 16.0;
+/// Both sides use the same measures, mirrored: a label at the outer edge, then the
+/// level bar, then the connection point facing the middle.
+const LABEL_W: f32 = 108.0;
+const METER_W: f32 = 120.0;
+const IN_METER_X: f32 = PAD + LABEL_W + 14.0;
+/// Distance of a connection point from its own edge of the patch area.
+const IN_DOT_X: f32 = IN_METER_X + METER_W + 22.0;
 
 /// What is remembered between launches.
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 struct Settings {
     input: String,
+    /// An optional second input device. Its channels are numbered after the first's.
+    #[serde(default)]
+    input2: String,
     output: String,
     /// Zero-based input channels for browser Ch 1 and Ch 2.
     sources: [Vec<usize>; 2],
@@ -92,32 +126,6 @@ fn capture_side_name(playback_name: &str) -> String {
     }
 }
 
-/// One line that says what goes where, e.g. "In 3 to Ch 1, In 1 + In 2 to Ch 2".
-fn describe_mapping(sources: &[Vec<usize>; 2]) -> String {
-    let parts: Vec<String> = sources
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.is_empty())
-        .map(|(ch, s)| {
-            let ins: Vec<String> = s.iter().map(|c| format!("In {}", c + 1)).collect();
-            format!("{} to {}", ins.join(" + "), BROWSER_CHANNELS[ch].0)
-        })
-        .collect();
-    if parts.is_empty() { "Nothing is connected yet".to_string() } else { parts.join(",  ") }
-}
-
-/// Color for secondary text. egui's own "weak" color is too faint to read on a light
-/// window, so this stays close enough to the text color to keep 4.5:1 contrast.
-fn muted(ui: &egui::Ui) -> Color32 {
-    if ui.visuals().dark_mode { Color32::from_gray(185) } else { Color32::from_gray(88) }
-}
-
-/// Secondary text in the readable muted color.
-fn note(ui: &mut egui::Ui, text: impl Into<String>) {
-    let color = muted(ui);
-    ui.label(egui::RichText::new(text).color(color));
-}
-
 /// Connects `input` to browser channel `ch`, or disconnects it if it is already wired
 /// there. An input feeds one browser channel at a time, so wiring it to one channel
 /// removes it from the other.
@@ -131,15 +139,77 @@ fn toggle_wire(sources: &mut [Vec<usize>; 2], input: usize, ch: usize) {
     }
 }
 
+/// Applies the app's theme to egui: colors, corner radii and spacing.
+fn apply_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::Theme::Dark);
+    let mut style = (*ctx.global_style()).clone();
+    let v = &mut style.visuals;
+    *v = egui::Visuals::dark();
+    v.panel_fill = theme::GROUND;
+    v.window_fill = theme::SURFACE;
+    v.extreme_bg_color = theme::WELL;
+    v.faint_bg_color = theme::SURFACE;
+    v.override_text_color = Some(theme::TEXT);
+    v.hyperlink_color = theme::MUTED;
+    v.warn_fg_color = theme::AMBER;
+    v.error_fg_color = theme::RED;
+    v.selection.bg_fill = theme::GREEN.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0, theme::GREEN);
+
+    let radius = egui::CornerRadius::same(6);
+    let w = &mut v.widgets;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, theme::EDGE);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, theme::TEXT);
+    w.noninteractive.corner_radius = radius;
+    for (state, fill) in [
+        (&mut w.inactive, theme::SURFACE),
+        (&mut w.hovered, theme::SURFACE_HOVER),
+        (&mut w.active, theme::SURFACE_HOVER),
+        (&mut w.open, theme::SURFACE_HOVER),
+    ] {
+        state.bg_fill = fill;
+        state.weak_bg_fill = fill;
+        state.bg_stroke = Stroke::new(1.0, theme::EDGE);
+        state.fg_stroke = Stroke::new(1.0, theme::TEXT);
+        state.corner_radius = radius;
+        state.expansion = 0.0;
+    }
+
+    style.spacing.item_spacing = vec2(10.0, 8.0);
+    style.spacing.button_padding = vec2(12.0, 6.0);
+    style.spacing.interact_size.y = 30.0;
+    ctx.set_global_style(style);
+}
+
+/// A label above a control: a direction word that carries the meaning ("From",
+/// "To"), then what it refers to in the quieter color.
+fn field_label(ui: &mut egui::Ui, direction: &str, what: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(egui::RichText::new(direction).size(13.5).strong().color(theme::TEXT));
+        ui.label(egui::RichText::new(what).size(12.5).color(theme::MUTED));
+    })
+    .response
+}
+
+/// A filled arrowhead pointing right, with its tip at `tip`.
+fn arrowhead(tip: Pos2, color: Color32) -> egui::Shape {
+    egui::Shape::convex_polygon(
+        vec![tip, tip + vec2(-10.0, -5.5), tip + vec2(-10.0, 5.5)],
+        color,
+        Stroke::NONE,
+    )
+}
+
 /// Paints a horizontal level bar into `rect`. `level` is 0..1 on the -60..0 dB scale.
 fn paint_meter(ui: &egui::Ui, rect: Rect, level: f32) {
     let painter = ui.painter();
-    painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    painter.rect_filled(rect, 3.0, theme::TROUGH);
     if level > 0.0 {
         let mut fill = rect;
         fill.set_width(rect.width() * level.clamp(0.0, 1.0));
         // Close to full scale means the signal is about to clip.
-        let color = if level > 0.95 { ui.visuals().error_fg_color } else { METER_GREEN };
+        let color = if level > 0.95 { theme::RED } else { theme::GREEN };
         painter.rect_filled(fill, 3.0, color);
     }
 }
@@ -177,7 +247,8 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: &egui::Context) -> Self {
+        apply_theme(ctx);
         let settings = load_settings();
         let mut app = App {
             saved: settings.clone(),
@@ -203,8 +274,10 @@ impl App {
         self.inputs.retain(|d| d.error.is_none());
         self.outputs.retain(|d| d.error.is_none());
 
-        // First run: preselect a virtual cable as the output when one is installed.
-        if self.settings.output.is_empty() {
+        // Pick an installed virtual cable automatically: on first run, and when the
+        // output chosen earlier is no longer there. A deliberate other choice stays.
+        let missing = !self.outputs.iter().any(|d| d.name == self.settings.output);
+        if self.settings.output.is_empty() || missing {
             if let Some(d) = self.outputs.iter().find(|d| engine::is_virtual_cable(&d.name)) {
                 self.settings.output = d.name.clone();
             }
@@ -215,8 +288,28 @@ impl App {
         self.inputs.iter().find(|d| d.name == self.settings.input)
     }
 
+    fn second_device(&self) -> Option<&DeviceInfo> {
+        self.inputs.iter().find(|d| !self.settings.input2.is_empty() && d.name == self.settings.input2)
+    }
+
+    /// Channel counts of the first and, if chosen, the second input device.
+    fn channel_groups(&self) -> (usize, usize) {
+        let first = self.input_device().map_or(0, |d| d.channels);
+        // A second device only counts once there is a first one.
+        let second = if first > 0 { self.second_device().map_or(0, |d| d.channels) } else { 0 };
+        (first, second)
+    }
+
     fn input_channels(&self) -> usize {
-        self.input_device().map_or(0, |d| d.channels)
+        let (first, second) = self.channel_groups();
+        first + second
+    }
+
+    /// Unwires every input of the second device, whose channels come after `first`.
+    fn unwire_second(&mut self, first: usize) {
+        for list in self.settings.sources.iter_mut() {
+            list.retain(|&c| c < first);
+        }
     }
 
     fn has_virtual_cable(&self) -> bool {
@@ -225,8 +318,12 @@ impl App {
 
     fn start(&mut self) {
         self.router = None;
+        let mut inputs = vec![self.settings.input.clone()];
+        if self.second_device().is_some() {
+            inputs.push(self.settings.input2.clone());
+        }
         let cfg = RouteConfig {
-            input: self.settings.input.clone(),
+            inputs,
             output: self.settings.output.clone(),
             sources: self.settings.sources.clone(),
             sum: self.settings.sum,
@@ -262,42 +359,54 @@ impl App {
     }
 
     fn setup_notice(&self, ui: &mut egui::Ui) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong("First, install a virtual audio cable");
-            ui.label(
-                "Channel Router plays your audio into a virtual cable, and the browser listens \
-                 to the other end. None is installed on this computer yet. Install one, then \
-                 press Refresh.",
-            );
-            ui.horizontal_wrapped(|ui| {
-                if cfg!(target_os = "macos") {
-                    ui.hyperlink_to("Get BlackHole 2ch (free, open source)", BLACKHOLE_URL);
-                } else {
-                    ui.hyperlink_to("Get VB-CABLE (www.vb-cable.com)", VB_CABLE_URL);
-                    ui.label("VB-CABLE is a donationware, all participations are welcome.");
-                }
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .stroke(Stroke::new(1.0, theme::AMBER))
+            .corner_radius(8)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Install a virtual cable first").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if cfg!(target_os = "macos") {
+                        ui.hyperlink_to(egui::RichText::new("Get BlackHole 2ch").color(theme::TEXT).underline(), BLACKHOLE_URL);
+                    } else {
+                        ui.hyperlink_to(egui::RichText::new("Get VB-CABLE (www.vb-cable.com)").color(theme::TEXT).underline(), VB_CABLE_URL);
+                        ui.label(egui::RichText::new("VB-CABLE is a donationware, all participations are welcome.").color(theme::MUTED));
+                    }
+                });
+                ui.label(egui::RichText::new("Then press Refresh.").color(theme::MUTED));
             });
-        });
     }
 
-    /// The two device choices and the browser column heading, lined up with the
-    /// patch area below them.
-    fn device_row(&mut self, ui: &mut egui::Ui, out_x: f32) -> bool {
+    /// The two device choices and the browser column label, lined up with the patch
+    /// area below them.
+    fn device_row(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         let total = ui.available_width();
-        let gap = 16.0;
-        let widths = [out_x - gap, (total - BROWSER_W - out_x - gap).max(180.0), BROWSER_W];
+        let gap = 14.0;
+        // Two equal halves, like the two sides of the patch area below.
+        let half = (total - gap) / 2.0;
+        let widths = [half, half];
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
             ui.allocate_ui_with_layout(vec2(widths[0], 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                 ui.set_width(widths[0]);
-                ui.label(egui::RichText::new("Audio interface").strong().size(15.0));
+                let label = field_label(ui, "From", "your audio device");
+                if let Some(d) = self.input_device() {
+                    if d.raw && d.channels != d.default_channels {
+                        label.on_hover_text(format!(
+                            "This interface has {} inputs. Windows lets other apps see only {}.",
+                            d.channels, d.default_channels
+                        ));
+                    }
+                }
                 egui::ComboBox::from_id_salt("input")
                     .width(widths[0] - 8.0)
                     .truncate()
-                    .selected_text(if self.settings.input.is_empty() { "Choose your interface" } else { &self.settings.input })
+                    .selected_text(if self.settings.input.is_empty() { "Choose..." } else { &self.settings.input })
                     .show_ui(ui, |ui| {
                         for d in &self.inputs {
                             let label = format!("{}  ({} inputs)", d.name, d.channels);
@@ -309,71 +418,136 @@ impl App {
                             }
                         }
                     });
+
+                // Some interfaces show up as several devices, with the instrument on
+                // one and the computer's sound on another. A second device covers that.
+                let first = self.input_device().map_or(0, |d| d.channels);
+                if self.settings.input2.is_empty() {
+                    if first > 0 && ui.link(egui::RichText::new("Add a second device").size(12.5)).clicked() {
+                        if let Some(d) = self.inputs.iter().find(|d| d.name != self.settings.input) {
+                            self.settings.input2 = d.name.clone();
+                            changed = true;
+                        }
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui.button("Remove").clicked() {
+                            self.settings.input2.clear();
+                            self.unwire_second(first);
+                            self.armed = None;
+                            changed = true;
+                        }
+                        let mut chosen = None;
+                        egui::ComboBox::from_id_salt("input2")
+                            .width(ui.available_width() - 8.0)
+                            .truncate()
+                            .selected_text(&self.settings.input2)
+                            .show_ui(ui, |ui| {
+                                for d in &self.inputs {
+                                    let label = format!("{}  ({} inputs)", d.name, d.channels);
+                                    if ui.selectable_label(self.settings.input2 == d.name, label).clicked() && self.settings.input2 != d.name {
+                                        chosen = Some(d.name.clone());
+                                    }
+                                }
+                            });
+                        if let Some(name) = chosen {
+                            self.settings.input2 = name;
+                            self.unwire_second(first);
+                            self.armed = None;
+                            changed = true;
+                        }
+                    });
+                }
             });
 
+            // The destination is the browser. The device that carries the sound there
+            // is found automatically when a known one is installed, so most people
+            // never have to open this list.
             ui.allocate_ui_with_layout(vec2(widths[1], 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
                 ui.set_width(widths[1]);
-                ui.label(egui::RichText::new("Virtual cable").strong().size(15.0));
+                let recommended = engine::is_virtual_cable(&self.settings.output);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(egui::RichText::new("To").size(13.5).strong().color(theme::TEXT));
+                    ui.label(egui::RichText::new("another app, through").size(12.5).color(theme::MUTED));
+                    if recommended {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("Recommended").size(12.5).color(theme::GREEN));
+                        });
+                    }
+                });
                 egui::ComboBox::from_id_salt("output")
                     .width(widths[1] - 8.0)
                     .truncate()
-                    .selected_text(if self.settings.output.is_empty() { "Choose the virtual cable" } else { &self.settings.output })
+                    .selected_text(if self.settings.output.is_empty() { "Choose..." } else { &self.settings.output })
                     .show_ui(ui, |ui| {
-                        for d in &self.outputs {
-                            let mark = if engine::is_virtual_cable(&d.name) { "  (virtual cable)" } else { "" };
-                            if ui.selectable_label(self.settings.output == d.name, format!("{}{mark}", d.name)).clicked()
-                                && self.settings.output != d.name
-                            {
+                        let mut pick = |ui: &mut egui::Ui, d: &DeviceInfo, label: String| {
+                            if ui.selectable_label(self.settings.output == d.name, label).clicked() && self.settings.output != d.name {
                                 self.settings.output = d.name.clone();
                                 changed = true;
                             }
+                        };
+                        // Known virtual cables come first and are marked.
+                        for d in self.outputs.iter().filter(|d| engine::is_virtual_cable(&d.name)) {
+                            pick(ui, d, format!("{}   (recommended)", d.name));
+                        }
+                        ui.separator();
+                        ui.label(egui::RichText::new("Other outputs play out loud").size(12.5).color(theme::MUTED));
+                        for d in self.outputs.iter().filter(|d| !engine::is_virtual_cable(&d.name)) {
+                            pick(ui, d, d.name.clone());
                         }
                     });
             });
-
-            ui.allocate_ui_with_layout(vec2(widths[2], 0.0), egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                ui.set_width(widths[2]);
-                ui.label(egui::RichText::new("Browser").strong().size(15.0));
-                ui.label("Your web app records from the virtual cable.");
-            });
         });
 
+        if self.second_device().is_some() && !engine::same_hardware(&self.settings.input, &self.settings.input2) {
+            ui.colored_label(theme::AMBER, "These are two separate devices. Their timing can drift apart over time.");
+        }
         if !self.settings.output.is_empty() && !engine::is_virtual_cable(&self.settings.output) {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "This does not look like a virtual cable. Audio sent here will be played out loud.",
-            );
+            ui.colored_label(theme::AMBER, "This output plays out loud. Other apps cannot record from it.");
         }
         changed
     }
 
     /// The patch area: inputs on the left, browser channels on the right, a wire for
     /// each connection. Click an input, then a browser channel, to toggle a wire.
-    fn patch(&mut self, ui: &mut egui::Ui, out_x: f32) -> bool {
-        let channels = self.input_channels();
-        if channels == 0 {
-            ui.add_space(18.0);
-            note(ui, "Choose your audio interface above. Its inputs will appear here.");
-            ui.add_space(18.0);
-            return false;
-        }
-
-        let rows = channels.max(2);
-        let height = rows as f32 * ROW_HEIGHT + 12.0;
+    fn patch(&mut self, ui: &mut egui::Ui) -> bool {
+        let (first, second) = self.channel_groups();
+        let channels = first + second;
+        // The second device's inputs sit below a line that names the device.
+        let group_gap = if second > 0 { GROUP_H } else { 0.0 };
+        let block = channels.max(2) as f32 * ROW_HEIGHT + group_gap;
+        let height = CAPTION_H + block + 16.0;
         let (rect, background) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-        let text = ui.visuals().text_color();
-        let weak = ui.visuals().weak_text_color();
-        let muted = muted(ui);
+        ui.painter().rect_filled(rect, 10.0, theme::WELL);
+
         let font = FontId::proportional(14.0);
         let small = FontId::proportional(12.5);
+        if channels == 0 {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Choose your audio device", font, theme::MUTED);
+            return false;
+        }
         let mut changed = false;
 
-        let in_y = |c: usize| rect.top() + 6.0 + ROW_HEIGHT * (c as f32 + 0.5);
-        // Center the two browser channels against the block of inputs.
-        let out_top = rect.top() + 6.0 + (rows as f32 - 2.0) * ROW_HEIGHT / 2.0;
+        // Captions say which side is which: sound enters on the left and leaves on
+        // the right.
+        let caption_y = rect.top() + 6.0 + CAPTION_H / 2.0;
+        ui.painter().text(pos2(rect.left() + PAD, caption_y), Align2::LEFT_CENTER, "Sound comes in", small.clone(), theme::MUTED);
+        ui.painter().text(pos2(rect.right() - PAD, caption_y), Align2::RIGHT_CENTER, "Sound goes out", small.clone(), theme::MUTED);
+
+        let top = rect.top() + 6.0 + CAPTION_H;
+        let in_y = |c: usize| top + ROW_HEIGHT * (c as f32 + 0.5) + if c >= first { group_gap } else { 0.0 };
+        // Center the two output channels against the block of inputs.
+        let out_top = top + (block - 2.0 * ROW_HEIGHT) / 2.0;
+        if second > 0 {
+            let y = top + first as f32 * ROW_HEIGHT + GROUP_H / 2.0;
+            let area = Rect::from_min_max(pos2(rect.left() + PAD, y - GROUP_H / 2.0), pos2(rect.left() + IN_DOT_X - 14.0, y + GROUP_H / 2.0));
+            ui.painter().with_clip_rect(area).text(area.left_center(), Align2::LEFT_CENTER, &self.settings.input2, small.clone(), theme::MUTED);
+        }
         let out_y = |ch: usize| out_top + ROW_HEIGHT * (ch as f32 + 0.5);
         let in_dot = |c: usize| pos2(rect.left() + IN_DOT_X, in_y(c));
-        let out_dot = |ch: usize| pos2(rect.left() + out_x, out_y(ch));
+        let out_dot = |ch: usize| pos2(rect.right() - IN_DOT_X, out_y(ch));
         let connected_to = |sources: &[Vec<usize>; 2], c: usize| -> Option<usize> {
             (0..2).find(|&ch| sources[ch].contains(&c))
         };
@@ -382,7 +556,7 @@ impl App {
         for ch in 0..2 {
             for &c in &self.settings.sources[ch] {
                 if c < channels {
-                    ui.painter().add(wire(in_dot(c), out_dot(ch), Stroke::new(2.5, WIRE_COLORS[ch])));
+                    ui.painter().add(wire(in_dot(c), out_dot(ch) - vec2(8.0, 0.0), Stroke::new(2.5, WIRE_COLORS[ch])));
                 }
             }
         }
@@ -390,7 +564,7 @@ impl App {
         if let Some(c) = self.armed {
             for ch in 0..2 {
                 if !self.settings.sources[ch].contains(&c) {
-                    ui.painter().add(wire(in_dot(c), out_dot(ch), Stroke::new(1.0, weak)));
+                    ui.painter().add(wire(in_dot(c), out_dot(ch) - vec2(8.0, 0.0), Stroke::new(1.0, theme::IDLE)));
                 }
             }
         }
@@ -399,7 +573,7 @@ impl App {
         for c in 0..channels {
             let y = in_y(c);
             let target = connected_to(&self.settings.sources, c);
-            let hit = Rect::from_min_max(pos2(rect.left(), y - ROW_HEIGHT / 2.0), pos2(rect.left() + IN_DOT_X + 14.0, y + ROW_HEIGHT / 2.0));
+            let hit = Rect::from_min_max(pos2(rect.left() + 6.0, y - ROW_HEIGHT / 2.0), pos2(rect.left() + IN_DOT_X + 14.0, y + ROW_HEIGHT / 2.0));
             let response = ui
                 .interact(hit, ui.scope_id().with(("in", c)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -408,39 +582,39 @@ impl App {
             }
             let armed = self.armed == Some(c);
             if armed || response.hovered() {
-                ui.painter().rect_filled(hit.shrink2(vec2(0.0, 3.0)), 6.0, ui.visuals().faint_bg_color);
+                ui.painter().rect_filled(hit.shrink2(vec2(0.0, 3.0)), 6.0, theme::SURFACE);
             }
             ui.painter().text(
-                pos2(rect.left() + 6.0, y),
+                pos2(rect.left() + PAD, y),
                 Align2::LEFT_CENTER,
                 format!("In {}", c + 1),
                 font.clone(),
-                if target.is_some() || armed { text } else { muted },
+                if target.is_some() || armed { theme::TEXT } else { theme::MUTED },
             );
-            let meter = Rect::from_min_size(pos2(rect.left() + IN_METER_X, y - 4.0), vec2(IN_METER_W, 8.0));
+            let meter = Rect::from_min_size(pos2(rect.left() + IN_METER_X, y - 3.0), vec2(METER_W, 6.0));
             paint_meter(ui, meter, self.in_levels.get(c).copied().unwrap_or(0.0));
 
             let dot = in_dot(c);
             match target {
                 Some(ch) => ui.painter().circle_filled(dot, 6.0, WIRE_COLORS[ch]),
-                None => ui.painter().circle_stroke(dot, 5.5, Stroke::new(1.5, weak)),
+                None => ui.painter().circle_stroke(dot, 5.5, Stroke::new(1.5, theme::IDLE)),
             };
             if armed {
-                ui.painter().circle_stroke(dot, 10.0, Stroke::new(2.0, text));
+                ui.painter().circle_stroke(dot, 10.0, Stroke::new(2.0, theme::TEXT));
             }
         }
 
-        // Browser channels: connection dot, name, purpose, meter.
+        // Browser channels, mirrored: arrowhead, meter, then the name at the edge.
+        let right = rect.right() - 6.0;
         for ch in 0..2 {
             let y = out_y(ch);
             let dot = out_dot(ch);
-            let right = rect.right() - BROWSER_W - 16.0;
             let hit = Rect::from_min_max(pos2(dot.x - 14.0, y - ROW_HEIGHT / 2.0), pos2(right, y + ROW_HEIGHT / 2.0));
             let mut response = ui.interact(hit, ui.scope_id().with(("out", ch)), Sense::click());
             if self.armed.is_some() {
                 response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if response.hovered() {
-                    ui.painter().rect_filled(hit.shrink2(vec2(0.0, 3.0)), 6.0, ui.visuals().faint_bg_color);
+                    ui.painter().rect_filled(hit.shrink2(vec2(0.0, 3.0)), 6.0, theme::SURFACE);
                 }
             }
             if response.clicked() {
@@ -450,93 +624,82 @@ impl App {
                 }
             }
 
-            let used = !self.settings.sources[ch].is_empty();
-            if used {
-                ui.painter().circle_filled(dot, 6.0, WIRE_COLORS[ch]);
-            } else {
-                ui.painter().circle_stroke(dot, 5.5, Stroke::new(1.5, weak));
-            }
+            // The wire ends in an arrowhead: sound flows into the browser channel.
+            let color = if self.settings.sources[ch].is_empty() { theme::IDLE } else { WIRE_COLORS[ch] };
+            ui.painter().add(arrowhead(dot + vec2(4.0, 0.0), color));
             let (name, purpose) = BROWSER_CHANNELS[ch];
-            ui.painter().text(pos2(dot.x + 16.0, y - 7.0), Align2::LEFT_CENTER, name, font.clone(), text);
-            ui.painter().text(pos2(dot.x + 16.0, y + 8.0), Align2::LEFT_CENTER, purpose, small.clone(), muted);
-            let meter_x = (dot.x + 126.0).min(right - OUT_METER_W);
-            paint_meter(ui, Rect::from_min_size(pos2(meter_x, y - 4.0), vec2(OUT_METER_W, 8.0)), self.out_levels[ch]);
+            let edge = rect.right() - PAD;
+            ui.painter().text(pos2(edge, y - 7.0), Align2::RIGHT_CENTER, purpose, font.clone(), theme::TEXT);
+            ui.painter().text(pos2(edge, y + 9.0), Align2::RIGHT_CENTER, name, small.clone(), theme::MUTED);
+            let meter = Rect::from_min_size(pos2(dot.x + 22.0, y - 3.0), vec2(METER_W, 6.0));
+            paint_meter(ui, meter, self.out_levels[ch]);
         }
-
-        // The last hop: both channels arrive in the browser under one device name.
-        let browser = Rect::from_min_max(pos2(rect.right() - BROWSER_W, out_top), pos2(rect.right(), out_top + 2.0 * ROW_HEIGHT));
-        let arrow_y = browser.center().y;
-        let arrow_from = pos2(browser.left() - 14.0, arrow_y);
-        let arrow_to = pos2(browser.left() - 2.0, arrow_y);
-        ui.painter().line_segment([arrow_from, arrow_to], Stroke::new(1.5, weak));
-        ui.painter().line_segment([arrow_to, arrow_to + vec2(-5.0, -4.0)], Stroke::new(1.5, weak));
-        ui.painter().line_segment([arrow_to, arrow_to + vec2(-5.0, 4.0)], Stroke::new(1.5, weak));
-        ui.painter().text(pos2(browser.left() + 8.0, arrow_y - 9.0), Align2::LEFT_CENTER, "Select this input device:", small.clone(), muted);
-        ui.painter().text(
-            pos2(browser.left() + 8.0, arrow_y + 9.0),
-            Align2::LEFT_CENTER,
-            capture_side_name(&self.settings.output),
-            font.clone(),
-            text,
-        );
 
         // A click on empty space cancels a half-made connection.
         if background.clicked() {
             self.armed = None;
         }
-
-        ui.add_space(4.0);
-        match self.armed {
-            Some(c) => {
-                ui.label(format!(
-                    "In {} is selected. Click Ch 1 or Ch 2 to connect it, or click the one it is wired to, to disconnect.",
-                    c + 1
-                ));
-            }
-            None => note(ui, "To change a wire, click an input and then a browser channel. Start routing to see which input your instrument is on."),
-        };
         changed
+    }
+
+    /// One short line under the patch area: how to rewire, or what to click next.
+    fn hint(&self, ui: &mut egui::Ui) {
+        let text = match self.armed {
+            Some(c) => format!("In {} selected. Now click a channel.", c + 1),
+            None if self.input_channels() > 0 => "Click an input, then a channel, to rewire.".to_string(),
+            None => String::new(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(text).size(12.5).color(theme::MUTED));
+            // The last hop happens in whichever app records the sound, so say it where the output ends.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new(capture_side_name(&self.settings.output)).size(13.5).strong());
+                ui.label(egui::RichText::new("In the other app, select").size(12.5).color(theme::MUTED));
+            });
+        });
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
         let ready = !self.settings.input.is_empty() && !self.settings.output.is_empty();
         ui.horizontal(|ui| {
+            let size = vec2(124.0, 36.0);
             if self.router.is_some() {
-                if ui.add(egui::Button::new(egui::RichText::new("Stop").size(15.0)).min_size(vec2(132.0, 36.0))).clicked() {
+                if ui.add(egui::Button::new(egui::RichText::new("Stop").size(15.0)).min_size(size)).clicked() {
                     self.stop();
                 }
             } else {
-                let label = egui::RichText::new("Start routing").size(15.0).strong().color(Color32::WHITE);
-                let button = egui::Button::new(label).fill(START_GREEN).min_size(vec2(132.0, 36.0));
+                let label = egui::RichText::new("Start").size(15.0).strong().color(theme::ON_GREEN);
+                let button = egui::Button::new(label).fill(theme::GREEN).stroke(Stroke::NONE).min_size(size);
                 if ui.add_enabled(ready, button).clicked() {
                     self.start();
                 }
             }
 
-            ui.vertical(|ui| match (&self.router, &self.error) {
+            // State: a dot and one or two words.
+            let (dot, text, color) = match (&self.router, &self.error) {
+                (Some(r), _) if r.stats.stream_errors.load(Ordering::Relaxed) > 0 => {
+                    (theme::RED, "Device lost. Stop, then Start.".to_string(), theme::RED)
+                }
                 (Some(r), _) => {
                     let s = &r.stats;
                     let dropouts = s.underruns.load(Ordering::Relaxed) + s.overruns.load(Ordering::Relaxed);
-                    ui.label(egui::RichText::new(format!("Routing:  {}", describe_mapping(&self.settings.sources))).strong());
-                    if s.stream_errors.load(Ordering::Relaxed) > 0 {
-                        ui.colored_label(
-                            ui.visuals().error_fg_color,
-                            "A device stopped responding. Check the connection, then press Stop and Start.",
-                        );
-                    } else {
-                        note(ui, format!("{} Hz, dropouts: {dropouts}. Keep this window open while you use the browser app.", r.info.sample_rate));
-                    }
+                    let extra = if dropouts > 3 { format!("  ·  {dropouts} dropouts") } else { String::new() };
+                    (theme::GREEN, format!("Routing{extra}"), theme::TEXT)
                 }
-                (None, Some(e)) => {
-                    ui.colored_label(ui.visuals().error_fg_color, format!("Could not start: {e}"));
+                (None, Some(e)) => (theme::RED, e.clone(), theme::RED),
+                (None, None) => (theme::IDLE, "Stopped".to_string(), theme::MUTED),
+            };
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 36.0), Sense::hover());
+            ui.painter().circle_filled(dot_rect.center(), 4.5, dot);
+            ui.label(egui::RichText::new(text).color(color));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.hyperlink_to("Help", GUIDE_URL);
+                if ui.button("Refresh").on_hover_text("Look for devices again").clicked() {
+                    self.refresh_devices();
                 }
-                (None, None) if ready => {
-                    ui.label(format!("Ready:  {}", describe_mapping(&self.settings.sources)));
-                    note(ui, "Nothing reaches the browser until you start routing.");
-                }
-                (None, None) => {
-                    note(ui, "Choose an audio interface and a virtual cable to begin.");
-                }
+                ui.checkbox(&mut self.settings.start_on_launch, "Start when opened");
             });
         });
     }
@@ -547,46 +710,20 @@ impl eframe::App for App {
         self.update_meters();
         let mut remap = false;
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        let panel = egui::Frame::new().fill(theme::GROUND).inner_margin(egui::Margin::symmetric(18, 16));
+        egui::CentralPanel::default().frame(panel).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label("Sends the inputs you choose from your audio interface into a virtual cable, where a browser app can record them.");
-                ui.add_space(10.0);
-
                 if !self.has_virtual_cable() {
                     self.setup_notice(ui);
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                 }
 
-                // The browser channels start a little past the middle, leaving room
-                // for the wires between the two columns.
-                let out_x = (ui.available_width() - BROWSER_W) * 0.56;
-                remap |= self.device_row(ui, out_x);
-                if let Some(d) = self.input_device() {
-                    if d.raw && d.channels != d.default_channels {
-                        note(ui, format!(
-                            "This interface has {} inputs. Windows lets other apps see only {}, which is why the browser needs the virtual cable.",
-                            d.channels, d.default_channels
-                        ));
-                    }
-                }
-                ui.add_space(6.0);
-                remap |= self.patch(ui, out_x);
-
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
+                remap |= self.device_row(ui);
+                ui.add_space(4.0);
+                remap |= self.patch(ui);
+                self.hint(ui);
+                ui.add_space(8.0);
                 self.controls(ui);
-
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.settings.start_on_launch, "Start routing when the app opens");
-                    if ui.button("Refresh devices").clicked() {
-                        self.refresh_devices();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.hyperlink_to("Setup guide and troubleshooting", GUIDE_URL);
-                    });
-                });
             });
         });
 
@@ -608,16 +745,16 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Channel Router")
-            .with_inner_size([840.0, 400.0])
-            .with_min_inner_size([700.0, 340.0]),
+            .with_inner_size([800.0, 362.0])
+            .with_min_inner_size([720.0, 344.0]),
         ..Default::default()
     };
-    eframe::run_native("Channel Router", options, Box::new(|_cc| Ok(Box::new(App::new()))))
+    eframe::run_native("Channel Router", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_side_name, default_sources, describe_mapping, meter_fraction, toggle_wire};
+    use super::{capture_side_name, default_sources, meter_fraction, toggle_wire};
 
     #[test]
     fn wiring_an_input_moves_it_and_clicking_again_removes_it() {
@@ -653,12 +790,5 @@ mod tests {
         assert_eq!(capture_side_name("CABLE Input(VB-Audio Virtual Cable)"), "CABLE Output");
         assert_eq!(capture_side_name("BlackHole 2ch"), "BlackHole 2ch");
         assert_eq!(capture_side_name(""), "the virtual cable");
-    }
-
-    #[test]
-    fn describes_the_mapping_in_words() {
-        assert_eq!(describe_mapping(&[vec![2], vec![0, 1]]), "In 3 to Ch 1,  In 1 + In 2 to Ch 2");
-        assert_eq!(describe_mapping(&[vec![0], vec![]]), "In 1 to Ch 1");
-        assert_eq!(describe_mapping(&[vec![], vec![]]), "Nothing is connected yet");
     }
 }
