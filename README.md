@@ -34,9 +34,9 @@ timing between the two channels is preserved.
   - **Windows:** [VB-CABLE](https://vb-audio.com/Cable/) (www.vb-cable.com).
     VB-CABLE is a donationware, all participations are welcome.
   - **macOS:** [BlackHole 2ch](https://existential.audio/blackhole/), free and open
-    source. Please consider supporting its author. Channel Router also has its own
-    virtual device for macOS, built on BlackHole; for now it has to be built from
-    source, see [driver/README.md](driver/README.md).
+    source. Please consider supporting its author. The macOS installer brings the
+    app's own virtual device instead, which is built on BlackHole; see
+    [driver/README.md](driver/README.md).
 - An audio interface with loopback switched on.
 
 Channel Router is not affiliated with VB-Audio, Existential Audio or IK Multimedia.
@@ -61,13 +61,17 @@ irm https://raw.githubusercontent.com/tave-teny/channel-router/main/install.ps1 
 
 With the zip or the script you install VB-CABLE yourself.
 
-**macOS:** download `channel-router-macos.dmg` from the
-[releases page](https://github.com/tave-teny/channel-router/releases), open it and drag
-**Channel Router** onto the **Applications** folder. Install
-[BlackHole 2ch](https://existential.audio/blackhole/) yourself.
+**macOS:** download `channel-router-macos.pkg` from the
+[releases page](https://github.com/tave-teny/channel-router/releases) and open it. It
+installs the app and its own virtual device, "Channel Router", which appears while the
+app is open. Nothing else is needed. The installer asks for an administrator password
+and restarts the audio service, so sound pauses for a moment.
 
-A zip with the same app is on the releases page too, and a script can download and
-install it for you in Terminal:
+If you prefer no installer, download `channel-router-macos.dmg`, open it and drag
+**Channel Router** onto the **Applications** folder. That is the app alone: install
+[BlackHole 2ch](https://existential.audio/blackhole/) yourself. A zip with the same app
+is on the releases page too, and a script can download and install it for you in
+Terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh

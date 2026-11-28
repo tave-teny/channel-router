@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 const WINDOW_TITLE: &str = "Channel Router";
 const VB_CABLE_URL: &str = "https://vb-audio.com/Cable/";
 const BLACKHOLE_URL: &str = "https://existential.audio/blackhole/";
+const RELEASES_URL: &str = "https://github.com/tave-teny/channel-router/releases/latest";
 const GUIDE_URL: &str = "https://github.com/tave-teny/channel-router/blob/main/docs/guide.md";
 /// Passed when the app is started at login: begin hidden in the notification area.
 const MINIMIZED_FLAG: &str = "--minimized";
@@ -582,6 +583,11 @@ impl App {
     }
 
     fn refresh_devices(&mut self) {
+        // The driver may have been installed while the app was open.
+        if !self.own_installed && own_device::installed() {
+            self.own_installed = true;
+            self.sync_own_device();
+        }
         self.inputs = engine::input_devices().unwrap_or_default();
         self.outputs = engine::output_devices().unwrap_or_default();
         self.inputs.retain(|d| d.error.is_none());
@@ -770,7 +776,10 @@ impl App {
                 ui.label(egui::RichText::new("Install a virtual cable first").strong());
                 ui.horizontal_wrapped(|ui| {
                     if cfg!(target_os = "macos") {
-                        ui.hyperlink_to(egui::RichText::new("Get BlackHole 2ch").color(theme::TEXT).underline(), BLACKHOLE_URL);
+                        // The installer brings the app's own device. BlackHole works too.
+                        ui.hyperlink_to(egui::RichText::new("Get the Channel Router installer").color(theme::TEXT).underline(), RELEASES_URL);
+                        ui.label(egui::RichText::new("It adds the Channel Router device. Or use").color(theme::MUTED));
+                        ui.hyperlink_to(egui::RichText::new("BlackHole 2ch").color(theme::TEXT).underline(), BLACKHOLE_URL);
                     } else {
                         ui.hyperlink_to(egui::RichText::new("Get VB-CABLE (www.vb-cable.com)").color(theme::TEXT).underline(), VB_CABLE_URL);
                         ui.label(egui::RichText::new("VB-CABLE is a donationware, all participations are welcome.").color(theme::MUTED));

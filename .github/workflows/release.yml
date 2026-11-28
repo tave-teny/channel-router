@@ -44,7 +44,43 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-      - name: Package the dmg and the zip
+      # With the signing secrets in place the release is signed with a Developer ID
+      # and notarized. Without them it is built unsigned, as before. See
+      # packaging/macos/SIGNING.md.
+      - name: Set up signing
+        env:
+          CERTIFICATES_P12: ${{ secrets.MACOS_CERTIFICATES_P12 }}
+          CERTIFICATES_PASSWORD: ${{ secrets.MACOS_CERTIFICATES_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERTIFICATES_P12" ]; then
+            echo "No signing certificates configured: building unsigned."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$CERTIFICATES_P12" | base64 --decode > "$RUNNER_TEMP/certificates.p12"
+          security import "$RUNNER_TEMP/certificates.p12" -k "$keychain" -P "$CERTIFICATES_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm "$RUNNER_TEMP/certificates.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity() { security find-identity -v "$keychain" | sed -n "s/.*\"\($1: .*\)\"/\1/p" | head -1; }
+          echo "SIGN_IDENTITY=$(identity 'Developer ID Application')" >> "$GITHUB_ENV"
+          echo "INSTALLER_IDENTITY=$(identity 'Developer ID Installer')" >> "$GITHUB_ENV"
+          if [ -n "$NOTARY_KEY_P8" ]; then
+            echo "$NOTARY_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+            echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+            echo "NOTARY_KEY_ID=$NOTARY_KEY_ID" >> "$GITHUB_ENV"
+            echo "NOTARY_ISSUER=$NOTARY_ISSUER" >> "$GITHUB_ENV"
+          fi
+      - name: Package the installer, the dmg and the zip
         run: |
           set -euo pipefail
           mkdir -p universal
@@ -58,6 +94,7 @@ jobs:
         with:
           name: macos
           path: |
+            channel-router-macos.pkg
             channel-router-macos.dmg
             channel-router-macos.zip
   publish:
@@ -76,4 +113,4 @@ jobs:
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
             channel-router-windows-x64-setup.exe channel-router-windows-x64.zip \
-            channel-router-macos.dmg channel-router-macos.zip
+            channel-router-macos.pkg channel-router-macos.dmg channel-router-macos.zip

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { font: 13px -apple-system, "Helvetica Neue", sans-serif; line-height: 1.5; }
+  h1 { font-size: 15px; }
+</style>
+</head>
+<body>
+<h1>Channel Router</h1>
+<p>This installs two things:</p>
+<ul>
+  <li><b>Channel Router</b>, the app, into the Applications folder.</li>
+  <li><b>The Channel Router audio device</b>, a small driver in
+      /Library/Audio/Plug-Ins/HAL. While the app is open it gives other apps an
+      input named "Channel Router". Nothing else is needed.</li>
+</ul>
+<p>At the end the installer restarts the audio service, so sound in every app
+pauses for a moment.</p>
+<p>The driver is based on BlackHole by Existential Audio Inc. Both are free and
+open source under the GNU General Public License v3.</p>
+</body>
+</html>

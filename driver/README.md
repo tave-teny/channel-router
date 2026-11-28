@@ -55,6 +55,8 @@ Building needs only the Xcode command line tools. Installing copies the driver t
 `/Library/Audio/Plug-Ins/HAL`, which needs an administrator password, and restarts
 the audio server, which interrupts sound in every app for a moment.
 
-A driver built this way is signed ad hoc. macOS loads it on the Mac that built it.
-A driver to hand out has to be signed with a Developer ID and notarized; set
-`SIGN_IDENTITY` for `build.sh` to sign it. There is no installer package yet.
+A driver built this way is signed ad hoc. Set `SIGN_IDENTITY` for `build.sh` to sign
+it with a Developer ID.
+
+Users get the driver from the installer, `channel-router-macos.pkg`, which
+`packaging/macos/package.sh` builds together with the app.

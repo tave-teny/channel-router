@@ -106,25 +106,31 @@ device. Channel 1 is your instrument and channel 2 is the computer's audio.
 The macOS build has been tested with an iRig HD X and BlackHole 2ch. There the
 interface shows up as one device with three inputs.
 
-### 1. Install BlackHole 2ch
+There are two ways to install. The installer is the complete setup; the disk image
+is the app alone.
 
-Either download the installer from <https://existential.audio/blackhole/> or, with
-Homebrew:
+### 1. Install Channel Router
 
-```sh
-brew install blackhole-2ch
-```
+**With the installer (recommended).**
 
-BlackHole is free and open source. Please consider supporting its author.
-
-### 2. Install Channel Router
-
-1. Download `channel-router-macos.dmg` from the
+1. Download `channel-router-macos.pkg` from the
    [releases page](https://github.com/tave-teny/channel-router/releases).
+2. Open it and follow the steps. It asks for an administrator password.
+
+It installs the app into **Applications** and the app's own virtual device,
+**Channel Router**. The device shows up in other apps while Channel Router is open
+and goes away when you quit it. You do not need BlackHole. At the end the installer
+restarts the audio service, so sound in every app pauses for a moment.
+
+**With the disk image, without the driver.**
+
+1. Download `channel-router-macos.dmg` from the same page.
 2. Open it. A window shows **Channel Router** next to the **Applications** folder.
 3. Drag **Channel Router** onto **Applications**, then eject the disk image.
 
-The app is not notarized. If macOS refuses to open it, right-click the app and choose
+This way you need a virtual cable of your own, see step 2.
+
+Neither file is notarized. If macOS refuses to open it, right-click it and choose
 **Open**, then confirm. On recent versions of macOS you may instead have to allow it
 under **System Settings → Privacy & Security**.
 
@@ -138,9 +144,20 @@ into `/Applications`:
 curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
 ```
 
+### 2. Install BlackHole 2ch (only without the installer)
+
+Either download the installer from <https://existential.audio/blackhole/> or, with
+Homebrew:
+
+```sh
+brew install blackhole-2ch
+```
+
+BlackHole is free and open source. Please consider supporting its author.
+
 ### 3. Sample rates
 
-Nothing to do: when routing starts, Channel Router switches **BlackHole 2ch** to the
+Nothing to do: when routing starts, Channel Router switches the virtual device to the
 sample rate of your interface. If it reports that the sample rates differ, open
 **Audio MIDI Setup** and set both devices to the same rate.
 
@@ -149,13 +166,15 @@ sample rate of your interface. If it reports that the sample rates differ, open
 1. Switch loopback on at your interface.
 2. Open Channel Router.
 3. **From:** choose your audio device.
-4. **To:** BlackHole is picked automatically and marked "Recommended". If it is not,
-   choose **BlackHole 2ch**.
+4. **To:** **Channel Router** is picked automatically, or **BlackHole 2ch** if you
+   installed without the driver. A check mark shows that the choice is a good one.
 5. Check the wires and press **Start**.
 
 ### 5. Use it in the browser
 
-In the browser app, choose **BlackHole 2ch** as the input device.
+In the browser app, choose **Channel Router** as the input device (**BlackHole 2ch**
+if you installed without the driver). The app shows the name below the output
+channels.
 
 ## Finding the right channels
 
@@ -264,4 +283,10 @@ menu shortcut. Settings are in `%APPDATA%\channel-router`.
 VB-CABLE is removed with its own setup program (**Remove Driver**).
 
 **macOS:** delete **Channel Router.app** from `/Applications`. Settings are in
-`~/Library/Application Support/channel-router`.
+`~/Library/Application Support/channel-router`. If you used the installer, remove the
+driver too, in Terminal:
+
+```sh
+sudo rm -rf /Library/Audio/Plug-Ins/HAL/ChannelRouter.driver
+sudo killall coreaudiod
+```

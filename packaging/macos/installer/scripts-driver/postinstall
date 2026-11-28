@@ -1,0 +1,7 @@
+#!/bin/sh
+# The audio server loads drivers when it starts, so restart it. Sound in every app
+# pauses for a moment; the system brings the server back by itself.
+driver="/Library/Audio/Plug-Ins/HAL/ChannelRouter.driver"
+/usr/sbin/chown -R root:wheel "$driver"
+/usr/bin/killall -9 coreaudiod 2>/dev/null || true
+exit 0

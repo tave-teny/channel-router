@@ -1,0 +1,4 @@
+#!/bin/sh
+# Close a running copy so the new one replaces it cleanly.
+/usr/bin/pkill -x channel-router 2>/dev/null || true
+exit 0

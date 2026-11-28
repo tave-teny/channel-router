@@ -21,9 +21,6 @@ jobs:
         run: cargo build --release --locked
       - name: Test
         run: cargo test --release --locked
-      - name: Build the macOS audio driver
-        if: runner.os == 'macOS'
-        run: driver/build.sh
       # Compile the installer too, so a broken script shows up before a release.
       - name: Build the Windows installer
         if: runner.os == 'Windows'
@@ -31,11 +28,15 @@ jobs:
         run: |
           choco install innosetup --no-progress -y
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /DAppVersion=0.0.0 packaging\windows\channel-router.iss
-      # Build the macOS packages too, and check the disk image is sound.
-      - name: Build the macOS dmg and zip
+      # Build the macOS packages too, which includes the audio driver, and check that
+      # the installer and the disk image are sound.
+      - name: Build the macOS installer, dmg and zip
         if: runner.os == 'macOS'
         run: |
           sh packaging/macos/package.sh 0.0.0 target/release .
+          pkgutil --expand channel-router-macos.pkg /tmp/cr-pkg
+          test -f /tmp/cr-pkg/app.pkg/Payload
+          test -x /tmp/cr-pkg/driver.pkg/Scripts/postinstall
           hdiutil verify channel-router-macos.dmg
           hdiutil attach -nobrowse -readonly -mountpoint /tmp/cr-dmg channel-router-macos.dmg
           ls -la /tmp/cr-dmg

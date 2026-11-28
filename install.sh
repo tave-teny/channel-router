@@ -4,7 +4,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
 #
 # It downloads the latest release, puts "Channel Router.app" into /Applications and
-# reports whether BlackHole is installed. It does not install any driver.
+# reports whether a virtual device is installed. It does not install any driver; the
+# installer on the releases page (channel-router-macos.pkg) does.
 set -eu
 
 repo="tave-teny/channel-router"
@@ -40,11 +41,15 @@ echo "Channel Router is installed in $dest"
 echo "Open it from Launchpad or Finder. It is not notarized: if macOS refuses to"
 echo "open it, right-click the app and choose Open."
 echo
-if [ -d "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver" ]; then
+if [ -d "/Library/Audio/Plug-Ins/HAL/ChannelRouter.driver" ]; then
+    echo "Virtual device found: Channel Router"
+elif [ -d "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver" ]; then
     echo "Virtual cable found: BlackHole 2ch"
 else
-    echo "BlackHole 2ch was not found. Channel Router needs a virtual audio cable."
-    echo "Install it from https://existential.audio/blackhole/ or with:"
+    echo "No virtual device was found. Channel Router needs one. Either run the"
+    echo "installer, which brings the app's own device:"
+    echo "    https://github.com/$repo/releases/latest/download/channel-router-macos.pkg"
+    echo "or install BlackHole 2ch from https://existential.audio/blackhole/ or with:"
     echo "    brew install blackhole-2ch"
 fi
 echo "Setup guide: https://github.com/$repo/blob/main/docs/guide.md"

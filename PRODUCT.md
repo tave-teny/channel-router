@@ -52,7 +52,8 @@ RAW mode and skipping the voice processing Windows applies to microphones.
   official download.
 - On macOS the app also has its own virtual device, "Channel Router" (`driver/`). It
   exists only while the app is open, the app prefers it over other virtual cables, and
-  a checkbox turns it off. It is not packaged yet, so users still install BlackHole.
+  a checkbox turns it off. The macOS installer (.pkg) installs it with the app; the
+  disk image and the zip carry the app alone and rely on BlackHole.
 - Channel Router must be running and routing whenever the browser app needs the audio.
   It typically sits open beside the browser during a practice session.
 - In the browser app the user selects the virtual cable's recording end, called
