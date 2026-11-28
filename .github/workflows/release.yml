@@ -22,10 +22,18 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/channel-router.exe, target/release/channel-router-cli.exe, README.md, LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath channel-router-windows-x64.zip
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $version = "$env:GITHUB_REF_NAME".TrimStart('v')
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$version" packaging\windows\channel-router.iss
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: channel-router-windows-x64.zip
+          path: |
+            channel-router-windows-x64.zip
+            channel-router-windows-x64-setup.exe
 
   macos:
     runs-on: macos-latest
@@ -74,4 +82,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            channel-router-windows-x64.zip channel-router-macos.zip
+            channel-router-windows-x64-setup.exe channel-router-windows-x64.zip channel-router-macos.zip

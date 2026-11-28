@@ -44,25 +44,26 @@ Channel Router is not affiliated with VB-Audio, Existential Audio or IK Multimed
 See the [setup guide](docs/guide.md) for step-by-step instructions with
 troubleshooting.
 
-**Windows**, in PowerShell:
+**Windows:** download `channel-router-windows-x64-setup.exe` from the
+[releases page](https://github.com/tave-teny/channel-router/releases) and run it. It
+installs for your user account without administrator rights. If VB-CABLE is not
+installed yet, the installer offers to download and install it for you; only that step
+asks for administrator approval.
+
+If you prefer no installer, download `channel-router-windows-x64.zip`, unpack it
+anywhere and run `channel-router.exe`, or let a script do that for you in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/tave-teny/channel-router/main/install.ps1 | iex
 ```
 
-This downloads the latest release into your user profile, adds a Start menu shortcut
-and tells you whether a virtual cable is installed. It does not need administrator
-rights and does not install any driver.
+With the zip or the script you install VB-CABLE yourself.
 
 **macOS**, in Terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
 ```
-
-You can also download a zip from the
-[releases page](https://github.com/tave-teny/channel-router/releases) and run the app
-from wherever you unpack it.
 
 ## Use
 

@@ -29,7 +29,30 @@ audio.
 
 ## Windows
 
-### 1. Install VB-CABLE
+### 1. Install Channel Router
+
+Download `channel-router-windows-x64-setup.exe` from the
+[releases page](https://github.com/tave-teny/channel-router/releases) and run it.
+
+- It installs for your user account and does not need administrator rights.
+- The first time you run it, Windows SmartScreen may say the app is unrecognized,
+  because the installer is not code-signed. Choose **More info → Run anyway**.
+- If VB-CABLE is not installed yet, the installer shows a ticked option to download
+  and install it. Leave it ticked unless you want to install it yourself.
+
+Channel Router then appears in the Start menu and under **Settings → Apps →
+Installed apps**, where you can remove it later.
+
+### 2. VB-CABLE, the virtual cable
+
+VB-CABLE is a donationware made by VB-Audio (www.vb-cable.com). All participations
+are welcome; if you find it useful, please support its author.
+
+If you let the installer handle it, Windows asks once for administrator approval and
+VB-Audio's own setup program installs the driver. The installer downloads it from
+VB-Audio and does not change it.
+
+To install it yourself instead:
 
 1. Download the driver pack from <https://vb-audio.com/Cable/>.
 2. Extract **all** files from the zip.
@@ -37,32 +60,21 @@ audio.
    press **Install Driver**.
 4. Restart the computer if the installer asks you to.
 
-VB-CABLE is a donationware made by VB-Audio (www.vb-cable.com). All participations
-are welcome; if you find it useful, please support its author.
-
 After installing, check your default playback device in **Settings → System →
 Sound**. Windows sometimes switches it to "CABLE Input", which makes your speakers go
 quiet. Set it back to your interface or speakers.
 
-### 2. Install Channel Router
+#### Without the installer
 
-Open PowerShell and run:
+Download `channel-router-windows-x64.zip` from the releases page, unpack it anywhere
+and run `channel-router.exe`. Or let a script download and unpack it for you, in
+PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/tave-teny/channel-router/main/install.ps1 | iex
 ```
 
-The script installs into `%LOCALAPPDATA%\Programs\ChannelRouter`, adds a Start menu
-shortcut and tells you whether it found a virtual cable. It does not need
-administrator rights.
-
-If you prefer to do it by hand, download the Windows zip from the
-[releases page](https://github.com/tave-teny/channel-router/releases), unpack it
-anywhere and run `channel-router.exe`.
-
-The first time you run it, Windows SmartScreen may say the app is unrecognized,
-because the app is not code-signed. Choose **More info → Run anyway**.
-
+Either way, install VB-CABLE yourself as described above.
 ### 3. Match the sample rates
 
 The interface and VB-CABLE must use the same sample rate.
@@ -230,9 +242,10 @@ button says why. Routing starts again by itself once the device is available.
 
 ## Uninstall
 
-**Windows:** untick **Open at sign-in**, quit the app from its notification-area icon,
-then delete `%LOCALAPPDATA%\Programs\ChannelRouter` and the **Channel Router**
-shortcut in the Start menu. Settings are in `%APPDATA%\channel-router`.
+**Windows:** remove **Channel Router** under **Settings → Apps → Installed apps**. If
+you used the zip or the script instead of the installer, untick **Open at sign-in**,
+quit the app from its notification-area icon, then delete its folder and the Start
+menu shortcut. Settings are in `%APPDATA%\channel-router`.
 VB-CABLE is removed with its own setup program (**Remove Driver**).
 
 **macOS:** delete **Channel Router.app** from `/Applications`. Settings are in
