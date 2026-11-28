@@ -119,16 +119,24 @@ BlackHole is free and open source. Please consider supporting its author.
 
 ### 2. Install Channel Router
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
-```
+1. Download `channel-router-macos.dmg` from the
+   [releases page](https://github.com/tave-teny/channel-router/releases).
+2. Open it. A window shows **Channel Router** next to the **Applications** folder.
+3. Drag **Channel Router** onto **Applications**, then eject the disk image.
 
-This puts **Channel Router.app** into `/Applications`. The app is not notarized. If
-macOS refuses to open it, right-click the app and choose **Open**, then confirm.
+The app is not notarized. If macOS refuses to open it, right-click the app and choose
+**Open**, then confirm. On recent versions of macOS you may instead have to allow it
+under **System Settings → Privacy & Security**.
 
 The first time it starts routing, macOS asks for permission to use the microphone.
 Allow it; an audio interface counts as a microphone.
 
+If you prefer Terminal, this downloads the zip from the same release and puts the app
+into `/Applications`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
+```
 ### 3. Match the sample rates
 
 Open **Audio MIDI Setup** and set your interface and **BlackHole 2ch** to the same

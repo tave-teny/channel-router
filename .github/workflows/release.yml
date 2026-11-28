@@ -44,29 +44,22 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
           cargo build --release --locked --target aarch64-apple-darwin
           cargo build --release --locked --target x86_64-apple-darwin
-      - name: Package the app bundle
+      - name: Package the dmg and the zip
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          app="dist/Channel Router.app"
-          mkdir -p "$app/Contents/MacOS"
+          mkdir -p universal
           for bin in channel-router channel-router-cli; do
-            lipo -create -output "$app/Contents/MacOS/$bin" \
+            lipo -create -output "universal/$bin" \
               "target/aarch64-apple-darwin/release/$bin" \
               "target/x86_64-apple-darwin/release/$bin"
           done
-          sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-          cp README.md LICENSE dist/
-          # Ad-hoc signature: required for the app to run on Apple silicon. It is not
-          # a Developer ID signature and the app is not notarized.
-          codesign --force --deep --sign - "$app"
-          cd dist
-          zip -r -y ../channel-router-macos.zip .
+          sh packaging/macos/package.sh "${GITHUB_REF_NAME#v}" universal .
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: channel-router-macos.zip
-
+          path: |
+            channel-router-macos.dmg
+            channel-router-macos.zip
   publish:
     needs: [windows, macos]
     runs-on: ubuntu-latest
@@ -82,4 +75,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            channel-router-windows-x64-setup.exe channel-router-windows-x64.zip channel-router-macos.zip
+            channel-router-windows-x64-setup.exe channel-router-windows-x64.zip \
+            channel-router-macos.dmg channel-router-macos.zip

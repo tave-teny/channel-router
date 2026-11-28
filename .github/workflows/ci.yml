@@ -28,3 +28,15 @@ jobs:
         run: |
           choco install innosetup --no-progress -y
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /DAppVersion=0.0.0 packaging\windows\channel-router.iss
+      # Build the macOS packages too, and check the disk image is sound.
+      - name: Build the macOS dmg and zip
+        if: runner.os == 'macOS'
+        run: |
+          sh packaging/macos/package.sh 0.0.0 target/release .
+          hdiutil verify channel-router-macos.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint /tmp/cr-dmg channel-router-macos.dmg
+          ls -la /tmp/cr-dmg
+          test -x "/tmp/cr-dmg/Channel Router.app/Contents/MacOS/channel-router"
+          test -L /tmp/cr-dmg/Applications
+          codesign --verify --deep "/tmp/cr-dmg/Channel Router.app"
+          hdiutil detach /tmp/cr-dmg

@@ -59,7 +59,13 @@ irm https://raw.githubusercontent.com/tave-teny/channel-router/main/install.ps1 
 
 With the zip or the script you install VB-CABLE yourself.
 
-**macOS**, in Terminal:
+**macOS:** download `channel-router-macos.dmg` from the
+[releases page](https://github.com/tave-teny/channel-router/releases), open it and drag
+**Channel Router** onto the **Applications** folder. Install
+[BlackHole 2ch](https://existential.audio/blackhole/) yourself.
+
+A zip with the same app is on the releases page too, and a script can download and
+install it for you in Terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/install.sh | sh
