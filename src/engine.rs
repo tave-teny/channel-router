@@ -167,8 +167,9 @@ pub struct Stats {
     pub stream_errors: AtomicU64,
     /// Smoothed time a sound takes through the route, in microseconds. 0 until known.
     latency_us: AtomicU32,
-    /// The largest block, in frames, any callback has handled so far. Devices hand
-    /// over sound in blocks, and the buffer between them has to hold a few of those.
+    /// The block size, in frames, the streams have settled on: the largest any of
+    /// them handles once running. Devices hand over sound in blocks, and the buffer
+    /// between them has to hold a few of those.
     pub block: AtomicUsize,
     /// Frames waiting in the buffer when the output last looked.
     pub buffered: AtomicUsize,
@@ -306,6 +307,37 @@ struct Sync {
     anchor_ns: AtomicI64,
     /// Set by the input when it had to drop frames, so the output realigns.
     resync: AtomicBool,
+    /// The block size this input has settled on, in frames.
+    block: AtomicUsize,
+}
+
+/// Follows the block size a stream settles on.
+///
+/// A stream's first few blocks are not typical: the system hands over whatever piled
+/// up while the stream was starting, often more than twice the usual size. Sizing the
+/// buffer by the largest block ever seen would keep that startup burst as delay for
+/// the whole session. So the first blocks are not remembered, and a rare large block
+/// later on fades out again over a few seconds.
+#[derive(Default)]
+struct BlockGauge {
+    calls: u32,
+    settled: usize,
+}
+
+impl BlockGauge {
+    const WARMUP_CALLS: u32 = 8;
+
+    /// Takes the size of the block being handled and returns the size to plan for.
+    fn note(&mut self, frames: usize) -> usize {
+        self.calls = self.calls.saturating_add(1);
+        if self.calls <= Self::WARMUP_CALLS {
+            // Plan for what is in hand, without remembering it.
+            return frames.max(self.settled);
+        }
+        let faded = self.settled - self.settled / 256;
+        self.settled = frames.max(faded);
+        self.settled
+    }
 }
 
 /// What the input and output callbacks tell each other about the pace of the route.
@@ -332,6 +364,7 @@ struct Feeder {
     /// Frames written so far.
     pushed: u64,
     frame_ns: f64,
+    gauge: BlockGauge,
 }
 
 impl Feeder {
@@ -350,7 +383,8 @@ impl Feeder {
             let next = if old == i64::MIN || (anchor - old).abs() > 5_000_000 { anchor } else { old + (anchor - old) / 8 };
             self.sync.anchor_ns.store(next, Ordering::Relaxed);
         }
-        self.stats.block.fetch_max(data.len() / self.mix.channels, Ordering::Relaxed);
+        let block = self.gauge.note(data.len() / self.mix.channels);
+        self.sync.block.store(block, Ordering::Relaxed);
         let mut overflowed = false;
         for frame in data.chunks_exact(self.mix.channels) {
             for (c, &s) in frame.iter().enumerate() {
@@ -513,7 +547,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
     let mut offset = 0;
     for o in opened {
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity_frames * 2);
-        let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(i64::MIN), resync: AtomicBool::new(false) });
+        let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(i64::MIN), resync: AtomicBool::new(false), block: AtomicUsize::new(0) });
         let local = |list: &Vec<usize>| -> Vec<usize> {
             list.iter().filter(|&&c| c >= offset && c < offset + o.channels).map(|&c| c - offset).collect()
         };
@@ -525,6 +559,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
             pace: pace.clone(),
             pushed: 0,
             frame_ns,
+            gauge: BlockGauge::default(),
         };
         drains.push(Drain { consumer, sync, popped: 0 });
         infos.push(InputInfo { name: device_name(&o.dev), channels: o.channels, raw: o.raw_id.is_some() });
@@ -674,11 +709,15 @@ where
     // Output silence until every buffer reaches the target fill. Refill after one
     // runs dry.
     let mut priming = true;
+    let mut gauge = BlockGauge::default();
     let stream = dev.build_output_stream(
         cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             pace.playing.store(true, Ordering::Relaxed);
-            let block = stats.block.fetch_max(data.len() / out_channels, Ordering::Relaxed).max(data.len() / out_channels);
+            // Plan the buffer for the larger of the output's own block and the inputs'.
+            let own = gauge.note(data.len() / out_channels);
+            let block = drains.iter().map(|d| d.sync.block.load(Ordering::Relaxed)).fold(own, usize::max);
+            stats.block.store(block, Ordering::Relaxed);
             let target_frames = target_fill(asked_frames, block, capacity_frames);
             // An input that dropped frames has lost its place in time: empty the
             // buffers and line them up again.
@@ -772,6 +811,24 @@ mod tests {
     }
 
     #[test]
+    fn block_gauge_forgets_the_startup_burst_but_follows_real_blocks() {
+        let mut gauge = BlockGauge::default();
+        // The system hands over a pile first, then settles on its usual size.
+        assert_eq!(gauge.note(1056), 1056);
+        for _ in 0..BlockGauge::WARMUP_CALLS {
+            gauge.note(480);
+        }
+        assert_eq!(gauge.note(480), 480);
+        // A larger block once running is planned for at once...
+        assert_eq!(gauge.note(960), 960);
+        // ...and fades out again when it does not come back.
+        for _ in 0..2000 {
+            gauge.note(480);
+        }
+        assert_eq!(gauge.note(480), 480);
+    }
+
+    #[test]
     fn parses_single_and_summed_channels() {
         assert_eq!(parse_channels("3", 4).unwrap(), vec![2]);
         assert_eq!(parse_channels("1+2", 4).unwrap(), vec![0, 1]);
@@ -813,7 +870,7 @@ mod tests {
             producer.push(n as f32).unwrap();
         }
         let _ = frame_ns;
-        let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(first_ns), resync: AtomicBool::new(false) });
+        let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(first_ns), resync: AtomicBool::new(false), block: AtomicUsize::new(0) });
         Drain { consumer, sync, popped: 0 }
     }
 
