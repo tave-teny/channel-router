@@ -716,7 +716,9 @@ impl App {
     fn patch(&mut self, ui: &mut egui::Ui) -> bool {
         let (first, second) = self.channel_groups();
         let channels = first + second;
-        let has_second = !self.settings.input2.is_empty();
+        // A second device only shows once the first one is there: its selector sits
+        // below the first device's inputs, and without those it has no place.
+        let has_second = !self.settings.input2.is_empty() && first > 0;
         // The second device's selector sits between the two groups of inputs. Without
         // a second device, a link to add one sits below the inputs.
         let second_head = if has_second { SELECT2_H } else { 0.0 };
@@ -763,7 +765,14 @@ impl App {
             egui::ComboBox::from_id_salt("input")
                 .width(SELECT_W)
                 .truncate()
-                .selected_text(if self.settings.input.is_empty() { "Choose..." } else { &self.settings.input })
+                .selected_text(if self.settings.input.is_empty() {
+                    "Choose...".to_string()
+                } else if first == 0 {
+                    // Chosen earlier, but not among the devices found now.
+                    format!("{}  (not found)", self.settings.input)
+                } else {
+                    self.settings.input.clone()
+                })
                 .show_ui(ui, |ui| {
                     for d in &self.inputs {
                         let label = format!("{}  ({} inputs)", d.name, d.channels);
@@ -874,14 +883,14 @@ impl App {
         });
 
         if channels == 0 {
-            // Nothing to wire yet. Say what to choose, right under the selector.
-            ui.painter().text(
-                pos2(left, top + 12.0),
-                Align2::LEFT_CENTER,
-                "Choose the interface your instrument is plugged into.",
-                FontId::proportional(12.5),
-                theme::MUTED,
-            );
+            // Nothing to wire yet. Say what to do, right under the selector: choose a
+            // device, or plug in the one that was chosen before.
+            let message = if self.settings.input.is_empty() {
+                "Choose the interface your instrument is plugged into."
+            } else {
+                "This device is not connected. Plug it in, or choose another one."
+            };
+            ui.painter().text(pos2(left, top + 12.0), Align2::LEFT_CENTER, message, FontId::proportional(12.5), theme::MUTED);
             return changed;
         }
 
