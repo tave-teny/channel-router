@@ -69,6 +69,9 @@ Confirmed:
   one interface stay in step; separate hardware drifts and the app says so.
 - Per-input and per-output level meters, used to find which input carries what.
 - Settings are remembered. Optional start of routing when the app opens.
+- On Windows the app stays in the notification area when its window is closed, comes
+  back by itself after a device was unplugged, and can open hidden at sign-in. On
+  macOS, closing the window quits; the same behavior there is undecided.
 - A command-line tool, `channel-router-cli`, runs the same engine and adds diagnostics.
 - The interface is English only. Documentation, code comments and commit messages are
   English.
@@ -81,7 +84,6 @@ cable", "browser channel" (Ch 1, Ch 2), "wire", "routing".
 
 Undecided:
 
-- Running in the system tray and starting with the operating system.
 - Bundling the virtual cable driver in the installer.
 
 ## Brand Commitments

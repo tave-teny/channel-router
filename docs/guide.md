@@ -145,9 +145,11 @@ browser will hear. Each connection is drawn as a wire with an arrow:
 - **Ch 2 (computer audio):** wire the loopback inputs to it. If two inputs go to the
   same channel, they are averaged.
 
-To change a wire, click an input and then click **Ch 1** or **Ch 2**. Clicking the
-channel an input is already wired to disconnects it. An input feeds one browser
-channel at a time.
+To connect an input, click it and then click **Ch 1** or **Ch 2**. An input feeds one
+channel at a time, so connecting it to the other channel moves the wire.
+
+To remove a wire, right-click its input. You can also click the input and then press
+**Remove wire** or the Delete key.
 
 To see which input is which, press **Start** and watch the level bars next
 to the inputs:
@@ -159,6 +161,21 @@ to the inputs:
 For an iRig HD X with loopback on, the instrument is input 3 and loopback is inputs
 1 and 2. Channel Router picks that mapping by default for any interface with three or
 more inputs.
+
+### Leaving it running
+
+On Windows, closing the window does not stop the app. It stays in the notification
+area, next to the clock, and keeps routing. Click its icon to open the window again.
+To stop it completely, right-click the icon and choose **Quit**.
+
+If you unplug your audio device, the app shows **Waiting for the device** and starts
+routing again by itself when the device is back.
+
+Tick **Open at sign-in** to have the app start hidden in the notification area when
+you sign in to Windows and begin routing right away. Then you never have to open it
+before practicing.
+
+On macOS, closing the window quits the app.
 
 ### When the instrument and the computer audio are on different devices
 
@@ -207,14 +224,15 @@ through the browser.
 A few at start are normal. If it keeps climbing, close other audio-heavy apps and
 check that both devices use the same sample rate.
 
-**"A device stopped responding"**
-The interface or the cable was unplugged or reconfigured. Press **Stop**, then
-**Start**.
+**"Waiting for the device"**
+The interface or the cable is unplugged, or could not be opened. The line below the
+button says why. Routing starts again by itself once the device is available.
 
 ## Uninstall
 
-**Windows:** delete `%LOCALAPPDATA%\Programs\ChannelRouter` and the **Channel
-Router** shortcut in the Start menu. Settings are in `%APPDATA%\channel-router`.
+**Windows:** untick **Open at sign-in**, quit the app from its notification-area icon,
+then delete `%LOCALAPPDATA%\Programs\ChannelRouter` and the **Channel Router**
+shortcut in the Start menu. Settings are in `%APPDATA%\channel-router`.
 VB-CABLE is removed with its own setup program (**Remove Driver**).
 
 **macOS:** delete **Channel Router.app** from `/Applications`. Settings are in

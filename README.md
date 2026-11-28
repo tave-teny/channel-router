@@ -76,8 +76,12 @@ from wherever you unpack it.
 5. In the browser app, choose the virtual cable as the input device. For VB-CABLE
    this is called **CABLE Output**.
 
-The app remembers your choices. Changes to the mapping apply immediately while it is
+The app remembers your choices. Changes to the wiring apply immediately while it is
 routing.
+
+On Windows, closing the window keeps the app routing from the notification area; quit
+from its icon there. If the audio device is unplugged, routing resumes by itself when it
+is back. **Open at sign-in** starts the app hidden when you sign in.
 
 ## Status
 
