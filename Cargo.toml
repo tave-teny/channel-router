@@ -2,12 +2,34 @@
 name = "channel-router"
 version = "0.1.0"
 edition = "2024"
+description = "Routes chosen input channels of an audio interface to a 2-channel virtual device, so browsers can use them"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/tave-teny/channel-router"
+readme = "README.md"
+
+[lib]
+name = "channel_router"
+path = "src/lib.rs"
+
+# The app users run.
+[[bin]]
+name = "channel-router"
+path = "src/gui.rs"
+
+# The same engine from a terminal, plus diagnostics.
+[[bin]]
+name = "channel-router-cli"
+path = "src/cli.rs"
 
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 cpal = "0.18.2"
+directories = "6.0.0"
+eframe = "0.37.0"
 rtrb = "0.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Threading", "Win32_Security", "Win32_Media_KernelStreaming", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }

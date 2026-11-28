@@ -1,0 +1,259 @@
+//! Command-line front end: list devices, probe channels, run a route.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use channel_router::engine::{self, RouteConfig};
+use clap::{Parser, Subcommand};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::SampleFormat;
+
+#[derive(Parser)]
+#[command(version, about = "Routes chosen input channels to a 2-channel virtual device")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List input and output devices with their channel counts
+    List,
+    /// Play a quiet test tone on an output and measure which input channels it returns on
+    Probe {
+        /// Input device: index from `list`, or part of its name
+        #[arg(short, long)]
+        input: String,
+        /// Output device that plays the test tone: index from `list`, or part of its name
+        #[arg(short, long)]
+        output: String,
+        /// Test tone level in dBFS (quiet by default)
+        #[arg(long, default_value_t = -30.0, allow_hyphen_values = true)]
+        level_db: f32,
+        /// Do not open the input in RAW mode on Windows
+        #[arg(long)]
+        no_raw: bool,
+    },
+    /// Start routing (stop with Ctrl+C)
+    Run {
+        /// Input device: index from `list`, or part of its name
+        #[arg(short, long)]
+        input: String,
+        /// Output device (the virtual cable): index from `list`, or part of its name
+        #[arg(short, long)]
+        output: String,
+        /// Input channels sent to output Ch1. Join several with `+`, e.g. `1+2`
+        #[arg(long, default_value = "3")]
+        ch1: String,
+        /// Input channels sent to output Ch2. Join several with `+`, e.g. `1+2`
+        #[arg(long, default_value = "1+2")]
+        ch2: String,
+        /// Add joined channels instead of averaging them (may clip)
+        #[arg(long)]
+        sum: bool,
+        /// Length of the buffer kept between input and output, in ms
+        #[arg(long, default_value_t = 20.0)]
+        buffer_ms: f32,
+        /// Do not use RAW mode on Windows. RAW is the default there: it skips the
+        /// voice processing Windows applies and delivers the device's real channels
+        #[arg(long)]
+        no_raw: bool,
+        /// Exit after this many seconds (for testing)
+        #[arg(long)]
+        seconds: Option<u64>,
+    },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::List => list(),
+        Cmd::Probe { input, output, level_db, no_raw } => probe(&input, &output, level_db, no_raw),
+        Cmd::Run { input, output, ch1, ch2, sum, buffer_ms, no_raw, seconds } => {
+            run(input, output, &ch1, &ch2, sum, buffer_ms, no_raw, seconds)
+        }
+    }
+}
+
+fn list() -> Result<()> {
+    println!("Input devices");
+    for d in engine::input_devices()? {
+        match &d.error {
+            None => {
+                let raw = if d.raw { format!("  (RAW; other apps see {} ch)", d.default_channels) } else { String::new() };
+                println!("  [{}] {}  -  {} ch, {} Hz{raw}", d.index, d.name, d.channels, d.sample_rate)
+            }
+            Some(e) => println!("  [{}] {}  -  cannot open: {e}", d.index, d.name),
+        }
+    }
+    println!("Output devices");
+    for d in engine::output_devices()? {
+        match &d.error {
+            None => {
+                let cable = if engine::is_virtual_cable(&d.name) { "  (virtual cable)" } else { "" };
+                println!("  [{}] {}  -  {} ch, {} Hz{cable}", d.index, d.name, d.channels, d.sample_rate)
+            }
+            Some(e) => println!("  [{}] {}  -  cannot open: {e}", d.index, d.name),
+        }
+    }
+    Ok(())
+}
+
+fn run(
+    input: String,
+    output: String,
+    ch1: &str,
+    ch2: &str,
+    sum: bool,
+    buffer_ms: f32,
+    no_raw: bool,
+    seconds: Option<u64>,
+) -> Result<()> {
+    let (in_channels, _, _) = engine::input_format(&input, no_raw)?;
+    let sources = [engine::parse_channels(ch1, in_channels)?, engine::parse_channels(ch2, in_channels)?];
+    let router = engine::start(&RouteConfig { input, output, sources: sources.clone(), sum, buffer_ms, no_raw })?;
+
+    let info = &router.info;
+    let show = |s: &Vec<usize>| s.iter().map(|c| format!("Ch{}", c + 1)).collect::<Vec<_>>().join("+");
+    let mode = if info.raw { ", RAW" } else { "" };
+    println!("Input:   {} ({} ch, {} Hz{mode})", info.input_name, info.in_channels, info.sample_rate);
+    println!("Output:  {} ({} ch)", info.output_name, info.out_channels);
+    println!("Mapping: {} -> output Ch1,  {} -> output Ch2", show(&sources[0]), show(&sources[1]));
+    println!("Routing. Press Ctrl+C to stop.");
+
+    let started = Instant::now();
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let s = &router.stats;
+        println!(
+            "  level Ch1 {:>6.1} dB  Ch2 {:>6.1} dB   underruns {}  overruns {}  errors {}",
+            engine::to_db(s.take_out_peak(0)),
+            engine::to_db(s.take_out_peak(1)),
+            s.underruns.load(Ordering::Relaxed),
+            s.overruns.load(Ordering::Relaxed),
+            s.stream_errors.load(Ordering::Relaxed),
+        );
+        if seconds.is_some_and(|s| started.elapsed() >= Duration::from_secs(s)) {
+            return Ok(());
+        }
+    }
+}
+
+const PROBE_HZ: f32 = 1000.0;
+/// Probe phases: 0 = silence, 1 = left only, 2 = right only.
+const PROBE_PHASES: [&str; 3] = ["silence (noise floor)", "tone on output left", "tone on output right"];
+
+/// Amplitude of the probe frequency in `samples`.
+fn tone_amplitude(samples: &[f32], rate: f32) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let w = 2.0 * std::f32::consts::PI * PROBE_HZ / rate;
+    let (mut re, mut im) = (0.0f64, 0.0f64);
+    for (n, &s) in samples.iter().enumerate() {
+        let a = w as f64 * n as f64;
+        re += s as f64 * a.cos();
+        im += s as f64 * a.sin();
+    }
+    (2.0 * (re * re + im * im).sqrt() / samples.len() as f64) as f32
+}
+
+fn probe(input: &str, output: &str, level_db: f32, no_raw: bool) -> Result<()> {
+    let host = cpal::default_host();
+    let in_dev = engine::pick(host.input_devices()?.collect(), input, "input")?;
+    let out_dev = engine::pick(host.output_devices()?.collect(), output, "output")?;
+    let in_cfg = in_dev.default_input_config().context("cannot open the input device")?;
+    let out_cfg = out_dev.default_output_config().context("cannot open the output device")?;
+    // Open the input the same way `run` does: RAW mode is the default on Windows.
+    let raw_id = engine::raw_endpoint(&in_dev, no_raw);
+    if (raw_id.is_none() && in_cfg.sample_format() != SampleFormat::F32) || out_cfg.sample_format() != SampleFormat::F32 {
+        bail!("probe only handles f32 devices for now");
+    }
+    let (in_channels, in_rate, in_kind) = match &raw_id {
+        Some((_, fmt)) => (fmt.0, fmt.1 as f32, "RAW"),
+        None => (in_cfg.channels() as usize, in_cfg.sample_rate() as f32, "default mode"),
+    };
+    let out_channels = out_cfg.channels() as usize;
+    let out_rate = out_cfg.sample_rate() as f32;
+    let amp = 10f32.powf(level_db / 20.0);
+
+    println!("Input:  {} ({in_channels} ch, {in_kind})", engine::device_name(&in_dev));
+    println!("Output: {} ({out_channels} ch), test tone {PROBE_HZ} Hz at {level_db} dBFS", engine::device_name(&out_dev));
+
+    // Phase 3 means "done". The input collects samples per phase and per channel.
+    let phase = Arc::new(AtomicUsize::new(0));
+    let captured: Arc<Mutex<Vec<Vec<Vec<f32>>>>> =
+        Arc::new(Mutex::new(vec![vec![Vec::new(); in_channels]; PROBE_PHASES.len()]));
+
+    let (p_in, cap) = (phase.clone(), captured.clone());
+    let collect = move |data: &[f32]| {
+        let ph = p_in.load(Ordering::Relaxed);
+        if ph >= PROBE_PHASES.len() {
+            return;
+        }
+        let mut cap = cap.lock().unwrap();
+        for frame in data.chunks_exact(in_channels) {
+            for (c, &s) in frame.iter().enumerate() {
+                cap[ph][c].push(s);
+            }
+        }
+    };
+    let in_stream: Box<dyn std::any::Any> = match &raw_id {
+        Some((id, _)) => engine::raw_blocks(id, collect, |e| eprintln!("input stream error: {e}"))?,
+        None => {
+            let s = in_dev.build_input_stream(
+                in_cfg.clone().into(),
+                move |data: &[f32], _: &cpal::InputCallbackInfo| collect(data),
+                |e| eprintln!("input stream error: {e}"),
+                None,
+            )?;
+            s.play()?;
+            Box::new(s)
+        }
+    };
+
+    let p_out = phase.clone();
+    let mut n = 0u64;
+    let out_stream = out_dev.build_output_stream(
+        out_cfg.clone().into(),
+        move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            let ph = p_out.load(Ordering::Relaxed);
+            for frame in data.chunks_exact_mut(out_channels) {
+                let s = amp * (2.0 * std::f32::consts::PI * PROBE_HZ * n as f32 / out_rate).sin();
+                n = (n + 1) % out_rate as u64;
+                for (c, o) in frame.iter_mut().enumerate() {
+                    *o = if (ph == 1 && c == 0) || (ph == 2 && c == 1) { s } else { 0.0 };
+                }
+            }
+        },
+        |e| eprintln!("output stream error: {e}"),
+        None,
+    )?;
+
+    out_stream.play()?;
+    for ph in 0..PROBE_PHASES.len() {
+        phase.store(ph, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    phase.store(PROBE_PHASES.len(), Ordering::Relaxed);
+    drop(out_stream);
+    drop(in_stream);
+
+    let cap = captured.lock().unwrap();
+    // Drop the first 0.5 s after each phase change: output and input latency let the
+    // previous phase leak into it.
+    let skip = (in_rate * 0.5) as usize;
+    println!("{PROBE_HZ} Hz component per input channel (dBFS)");
+    for (ph, name) in PROBE_PHASES.iter().enumerate() {
+        let cols: Vec<String> = (0..in_channels)
+            .map(|c| {
+                let s = &cap[ph][c];
+                let s = if s.len() > skip { &s[skip..] } else { &s[..0] };
+                format!("Ch{} {:>7.1}", c + 1, engine::to_db(tone_amplitude(s, in_rate)))
+            })
+            .collect();
+        println!("  {name:<24} {}", cols.join("   "));
+    }
+    Ok(())
+}
