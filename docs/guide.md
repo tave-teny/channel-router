@@ -242,9 +242,14 @@ amount, so measurements that compare the instrument with the computer audio are 
 affected. Listen to your instrument through the interface's direct monitoring, not
 through the browser.
 
+The number next to **Routing** is that delay in milliseconds. **Block size**, at the
+bottom right, trades delay against dropouts: a smaller block means less delay. On
+Windows the choice appears only when the virtual cable accepts more than one size;
+VB-CABLE accepts 128 to 480 frames.
+
 **Dropouts counter goes up**
-A few at start are normal. If it keeps climbing, close other audio-heavy apps and
-check that both devices use the same sample rate.
+A few at start are normal. If it keeps climbing, choose a larger **Block size**, close
+other audio-heavy apps and check that both devices use the same sample rate.
 
 **"Waiting for the device"**
 The interface or the cable is unplugged, or could not be opened. The line below the

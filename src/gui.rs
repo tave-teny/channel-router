@@ -62,12 +62,32 @@ const OUTPUT_CHANNELS: [&str; 2] = ["Ch 1", "Ch 2"];
 /// Wire colors per output channel, so crossing wires stay easy to follow.
 const WIRE_COLORS: [Color32; 2] = [theme::AMBER, theme::BLUE];
 
-/// The block size can be chosen on macOS. Elsewhere the system's own size is used.
+/// On macOS any of these block sizes can be asked for. On Windows the output device
+/// decides which sizes it accepts, and most accept only one; see `block_options`.
 const BLOCK_SIZE_OPTION: bool = cfg!(target_os = "macos");
 /// Block sizes on offer, in frames.
 const BLOCK_SIZES: [u32; 6] = [32, 64, 128, 256, 512, 1024];
 /// At 48 kHz this gives about 12 ms from the audio device to the other app.
 const DEFAULT_BLOCK: u32 = 64;
+/// Sizes offered on Windows, as far as the output device accepts them.
+const WINDOWS_BLOCK_SIZES: [u32; 5] = [128, 192, 256, 384, 480];
+/// The Windows default: clearly less delay than the system's 480, with room to spare.
+const WINDOWS_DEFAULT_BLOCK: u32 = 256;
+
+/// The block sizes to offer for an output device that accepts `range` (smallest and
+/// largest, in frames), and which one to use when nothing valid was chosen yet.
+fn windows_block_options(range: Option<(u32, u32)>) -> Vec<u32> {
+    let Some((min, max)) = range else { return vec![] };
+    let mut sizes: Vec<u32> = WINDOWS_BLOCK_SIZES.iter().copied().filter(|s| (min..=max).contains(s)).collect();
+    // Always include the ends of the range, so the device's own limits can be chosen.
+    for edge in [min, max] {
+        if !sizes.contains(&edge) {
+            sizes.push(edge);
+        }
+    }
+    sizes.sort_unstable();
+    sizes
+}
 
 const ROW_HEIGHT: f32 = 36.0;
 /// Height of the line of labels at the top of the patch area.
@@ -462,6 +482,12 @@ mod login {
     }
 }
 
+/// The answer of a block size lookup: which output it was for and what it accepts.
+struct BlockRange {
+    output: String,
+    range: Option<(u32, u32)>,
+}
+
 struct App {
     settings: Settings,
     saved: Settings,
@@ -485,6 +511,13 @@ struct App {
     open_at_login: bool,
     /// True when the driver of the app's own virtual device is installed.
     own_installed: bool,
+    /// The block sizes the chosen output accepts on Windows, and which output that
+    /// was looked up for. Looking it up opens the device, which can take seconds on
+    /// the thread that draws the window, so a helper thread does it and reports here.
+    block_range: Option<(u32, u32)>,
+    block_range_of: String,
+    block_lookups: (std::sync::mpsc::Sender<BlockRange>, std::sync::mpsc::Receiver<BlockRange>),
+    ctx: egui::Context,
     /// Keeps the app's own virtual device present. Dropping it takes the device away.
     own: Option<own_device::Holder>,
 }
@@ -513,6 +546,10 @@ impl App {
             #[cfg(windows)]
             open_at_login: login::is_enabled(),
             own_installed: own_device::installed(),
+            block_range: None,
+            block_range_of: String::new(),
+            block_lookups: std::sync::mpsc::channel(),
+            ctx: ctx.clone(),
             own: None,
             quit,
         };
@@ -567,6 +604,44 @@ impl App {
                 self.settings.output_auto = true;
             }
         }
+    }
+
+    /// The block sizes the user can choose between. Empty when there is no choice.
+    fn block_options(&mut self) -> Vec<u32> {
+        if BLOCK_SIZE_OPTION {
+            return BLOCK_SIZES.to_vec();
+        }
+        // Ask once per output; until the answer is in, there is nothing to choose.
+        if self.block_range_of != self.settings.output {
+            self.block_range_of = self.settings.output.clone();
+            self.block_range = None;
+            let (output, answers, ctx) = (self.settings.output.clone(), self.block_lookups.0.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let range = engine::output_block_range(&output);
+                let _ = answers.send(BlockRange { output, range });
+                ctx.request_repaint();
+            });
+        }
+        while let Ok(answer) = self.block_lookups.1.try_recv() {
+            // An answer for an output the user has since moved away from is stale.
+            if answer.output == self.settings.output {
+                self.block_range = answer.range;
+            }
+        }
+        windows_block_options(self.block_range)
+    }
+
+    /// The block size to ask the devices for. On Windows the engine fits it to what
+    /// the output device accepts, so it is safe to ask before the range is known.
+    fn chosen_block(&self) -> Option<u32> {
+        if BLOCK_SIZE_OPTION {
+            return Some(self.settings.block_frames);
+        }
+        if !cfg!(windows) {
+            return None;
+        }
+        let chosen = self.settings.block_frames;
+        Some(if WINDOWS_BLOCK_SIZES.contains(&chosen) { chosen } else { WINDOWS_DEFAULT_BLOCK })
     }
 
     fn input_device(&self) -> Option<&DeviceInfo> {
@@ -626,14 +701,16 @@ impl App {
         if !self.settings.input2.is_empty() {
             inputs.push(self.settings.input2.clone());
         }
+        let block = self.chosen_block();
         self.service.start(RouteConfig {
             inputs,
             output: self.settings.output.clone(),
             sources: self.settings.sources.clone(),
             sum: self.settings.sum,
-            // With a chosen block size the buffer is two blocks; otherwise 20 ms.
-            buffer_ms: if BLOCK_SIZE_OPTION { 0.0 } else { 20.0 },
-            block_frames: BLOCK_SIZE_OPTION.then_some(self.settings.block_frames),
+            // The buffer is sized from the block sizes of the devices. Only where
+            // those are left to the audio library is a fixed 20 ms asked for.
+            buffer_ms: if block.is_some() || cfg!(windows) { 0.0 } else { 20.0 },
+            block_frames: block,
             no_raw: false,
         });
     }
@@ -1120,15 +1197,24 @@ impl App {
                     own_device_wanted = Some(on);
                 }
             }
-            if BLOCK_SIZE_OPTION {
+            // Shown only when there is a choice: always on macOS, and on Windows when
+            // the output device accepts more than one size.
+            let options = self.block_options();
+            if options.len() > 1 {
+                // Show the nearest size on offer at or below the one being asked for.
+                let asked = self.chosen_block().unwrap_or(options[0]);
+                let current = options.iter().copied().filter(|&s| s <= asked).max().unwrap_or(options[0]);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     egui::ComboBox::from_id_salt("block")
                         .width(96.0)
-                        .selected_text(quiet(&format!("{} frames", self.settings.block_frames)))
+                        .selected_text(quiet(&format!("{current} frames")))
                         .show_ui(ui, |ui| {
-                            for frames in BLOCK_SIZES {
-                                block_changed |= ui.selectable_value(&mut self.settings.block_frames, frames, format!("{frames} frames")).changed();
+                            for frames in options {
+                                if ui.selectable_label(current == frames, format!("{frames} frames")).clicked() && current != frames {
+                                    self.settings.block_frames = frames;
+                                    block_changed = true;
+                                }
                             }
                         });
                     ui.label(egui::RichText::new("Block size").color(theme::MUTED))
@@ -1255,7 +1341,16 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_side_name, default_sources, drifts, meter_fraction, toggle_wire};
+    use super::{windows_block_options, capture_side_name, default_sources, drifts, meter_fraction, toggle_wire};
+    #[test]
+    fn windows_offers_only_block_sizes_the_output_accepts() {
+        // VB-CABLE accepts 128 to 480 frames.
+        assert_eq!(windows_block_options(Some((128, 480))), vec![128, 192, 256, 384, 480]);
+        // A device with an odd range still gets its own limits.
+        assert_eq!(windows_block_options(Some((160, 441))), vec![160, 192, 256, 384, 441]);
+        // One size only, or unknown: nothing to choose.
+        assert!(windows_block_options(None).is_empty());
+    }
 
     #[test]
     fn two_devices_drift_only_when_both_are_wired() {

@@ -247,6 +247,7 @@ pub struct RouteConfig {
     pub buffer_ms: f32,
     /// Block size to ask the devices for, in frames. `None` leaves the system's own.
     pub block_frames: Option<u32>,
+
     /// Do not use RAW mode on Windows.
     pub no_raw: bool,
 }
@@ -275,7 +276,7 @@ pub struct Router {
     pub info: RouteInfo,
     pub stats: Arc<Stats>,
     _inputs: Vec<Box<dyn Any>>,
-    _output: cpal::Stream,
+    _output: Box<dyn Any>,
 }
 
 /// Channel count and sample rate the router would see on this input, without
@@ -348,10 +349,13 @@ struct Pace {
     playing: AtomicBool,
 }
 
-/// How many frames to keep buffered: the length asked for, but never less than two
-/// of the largest blocks seen, and never more than a quarter of the buffer.
-fn target_fill(asked: usize, block: usize, capacity: usize) -> usize {
-    asked.max(2 * block).min(capacity / 4)
+/// How many frames to keep buffered: the length asked for, but never less than one
+/// block of the input plus one of the output, and never more than a quarter of the
+/// buffer. The input adds a whole block at a time and the output takes a whole block
+/// at a time, so that sum is the least that never runs dry. When both sides use the
+/// same block size it is two blocks.
+fn target_fill(asked: usize, in_block: usize, out_block: usize, capacity: usize) -> usize {
+    asked.max(in_block + out_block).min(capacity / 4)
 }
 
 /// The writing end of one input device's buffer.
@@ -578,11 +582,31 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         offset += o.channels;
     }
 
-    let out_stream_cfg = stream_config(&out_cfg, cfg.block_frames);
-    let output = by_format!(
-        out_cfg.sample_format(), build_output, &out_dev, out_stream_cfg, out_channels, target_frames, capacity_frames, pace, frame_ns, drains, stats.clone()
-    )?;
-    output.play()?;
+    let player = Player {
+        out_channels,
+        asked_frames: target_frames,
+        capacity_frames,
+        pace,
+        frame_ns,
+        drains,
+        stats: stats.clone(),
+        priming: true,
+        gauge: BlockGauge::default(),
+    };
+    // On Windows the output is opened directly when the device allows it, because
+    // only that way can its block size be chosen. Otherwise the audio library opens
+    // it. The direct way plays the device's own format, so it needs the device to
+    // already run at the route's rate.
+    let direct = out_cfg.sample_rate() == default_out_cfg.sample_rate() && out_cfg.sample_format() == SampleFormat::F32;
+    let output: Box<dyn Any> = match direct.then(|| raw_render_id(&out_dev)).flatten() {
+        Some(id) => start_raw_output(&id, cfg.block_frames, player)?,
+        None => {
+            let out_stream_cfg = stream_config(&out_cfg, cfg.block_frames);
+            let s = by_format!(out_cfg.sample_format(), build_output, &out_dev, out_stream_cfg, player)?;
+            s.play()?;
+            Box::new(s)
+        }
+    };
 
     Ok(Router {
         info: RouteInfo {
@@ -691,98 +715,163 @@ where
     Ok(stream)
 }
 
-fn build_output<T>(
-    dev: &Device,
-    cfg: StreamConfig,
+/// The reading side of the route: takes sound out of the buffers and hands it to the
+/// output device, whichever way that device was opened.
+struct Player {
     out_channels: usize,
     asked_frames: usize,
     capacity_frames: usize,
     pace: Arc<Pace>,
     frame_ns: f64,
-    mut drains: Vec<Drain>,
+    drains: Vec<Drain>,
     stats: Arc<Stats>,
-) -> Result<cpal::Stream>
+    /// Silence is played until every buffer reaches the target fill, and again after
+    /// one runs dry.
+    priming: bool,
+    gauge: BlockGauge,
+}
+
+impl Player {
+    /// Fills one block of interleaved f32 for the output device. `playback_ns` is
+    /// when its first frame will play, on the clock capture times use.
+    fn fill(&mut self, data: &mut [f32], playback_ns: Option<i64>) {
+        let (stats, frame_ns) = (&self.stats, self.frame_ns);
+        self.pace.playing.store(true, Ordering::Relaxed);
+        // Plan the buffer for one block of the output plus one of the largest input.
+        let out_block = self.gauge.note(data.len() / self.out_channels);
+        let in_block = self.drains.iter().map(|d| d.sync.block.load(Ordering::Relaxed)).max().unwrap_or(0);
+        stats.block.store(out_block.max(in_block), Ordering::Relaxed);
+        let target_frames = target_fill(self.asked_frames, in_block, out_block, self.capacity_frames);
+        // An input that dropped frames has lost its place in time: empty the
+        // buffers and line them up again.
+        if self.drains.iter().any(|d| d.sync.resync.swap(false, Ordering::Relaxed)) {
+            for d in self.drains.iter_mut() {
+                let all = d.frames();
+                d.skip(all);
+            }
+            self.priming = true;
+        }
+        let fill = |drains: &[Drain]| drains.iter().map(Drain::frames).min().unwrap_or(0);
+        if self.priming && self.drains.iter().all(|d| d.frames() >= target_frames) {
+            align(&mut self.drains, frame_ns);
+            // The inputs ran while the output was getting ready. Start from the
+            // target fill, not from whatever piled up, or all of it stays as delay.
+            let extra = fill(&self.drains).saturating_sub(target_frames);
+            for d in self.drains.iter_mut() {
+                d.skip(extra);
+            }
+            self.priming = false;
+        }
+        // If the output clock runs slow and the buffers pile up, drop the oldest
+        // frames from all of them alike, so latency does not grow.
+        let mut least = fill(&self.drains);
+        if !self.priming && least > target_frames * 2 {
+            for d in self.drains.iter_mut() {
+                d.skip(least - target_frames);
+            }
+            least = target_frames;
+            stats.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+        // Latency: when the frame about to be played was captured, against when it
+        // will play. If the two devices do not share a clock to compare, count
+        // what waits in the buffer instead.
+        if !self.priming {
+            let captured = self.drains.iter().filter_map(|d| d.head_ns(frame_ns)).min();
+            let measured = playback_ns.zip(captured).map(|(p, c)| p - c).filter(|ns| (1..2_000_000_000).contains(ns));
+            stats.buffered.store(least, Ordering::Relaxed);
+            let buffered = (least as f64 * frame_ns) as i64;
+            stats.note_latency(measured.unwrap_or(buffered));
+        }
+        for frame in data.chunks_exact_mut(self.out_channels) {
+            let (mut l, mut r) = (0.0f32, 0.0f32);
+            if !self.priming && self.drains.iter().any(|d| d.frames() == 0) {
+                self.priming = true;
+                stats.underruns.fetch_add(1, Ordering::Relaxed);
+            }
+            if !self.priming {
+                for d in self.drains.iter_mut() {
+                    l += d.consumer.pop().unwrap_or(0.0);
+                    r += d.consumer.pop().unwrap_or(0.0);
+                    d.popped += 1;
+                }
+            }
+            Stats::note(&stats.out_peak[0], l);
+            Stats::note(&stats.out_peak[1], r);
+            for (i, s) in frame.iter_mut().enumerate() {
+                *s = match i {
+                    0 => l,
+                    // With a 1-channel output, Ch2 is discarded.
+                    1 => r,
+                    _ => 0.0,
+                };
+            }
+        }
+    }
+}
+
+/// The endpoint ID to open an output device directly with, if it can be.
+#[cfg(windows)]
+fn raw_render_id(dev: &Device) -> Option<String> {
+    let id = dev.id().ok()?.id().to_string();
+    crate::wasapi_raw::render_periods(&id).ok().map(|_| id)
+}
+
+#[cfg(not(windows))]
+fn raw_render_id(_dev: &Device) -> Option<String> {
+    None
+}
+
+/// The block sizes, in frames, that can be chosen for an output device: the smallest
+/// and the largest. `None` when the device has one size only or the range is not
+/// known on this system.
+#[cfg(windows)]
+pub fn output_block_range(output: &str) -> Option<(u32, u32)> {
+    let host = cpal::default_host();
+    let dev = pick(host.output_devices().ok()?.collect(), output, "output").ok()?;
+    let periods = crate::wasapi_raw::render_periods(dev.id().ok()?.id()).ok()?;
+    (periods.max > periods.min).then_some((periods.min, periods.max))
+}
+
+#[cfg(not(windows))]
+pub fn output_block_range(_output: &str) -> Option<(u32, u32)> {
+    None
+}
+
+#[cfg(windows)]
+fn start_raw_output(id: &str, block_frames: Option<u32>, mut player: Player) -> Result<Box<dyn Any>> {
+    let err_stats = player.stats.clone();
+    let render = crate::wasapi_raw::start_render(
+        id,
+        block_frames,
+        move |data: &mut [f32], playback_ns: Option<i64>| player.fill(data, playback_ns),
+        move |e| {
+            err_stats.stream_errors.fetch_add(1, Ordering::Relaxed);
+            eprintln!("output stream error: {e}");
+        },
+    )?;
+    Ok(Box::new(render))
+}
+
+#[cfg(not(windows))]
+fn start_raw_output(_id: &str, _block_frames: Option<u32>, _player: Player) -> Result<Box<dyn Any>> {
+    bail!("direct output is only used on Windows")
+}
+
+fn build_output<T>(dev: &Device, cfg: StreamConfig, mut player: Player) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32> + Send + 'static,
 {
-    let err_stats = stats.clone();
-    // Output silence until every buffer reaches the target fill. Refill after one
-    // runs dry.
-    let mut priming = true;
-    let mut gauge = BlockGauge::default();
+    let err_stats = player.stats.clone();
+    // The player works in f32; the device may want another sample type.
+    let mut scratch: Vec<f32> = Vec::new();
     let stream = dev.build_output_stream(
         cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-            pace.playing.store(true, Ordering::Relaxed);
-            // Plan the buffer for the larger of the output's own block and the inputs'.
-            let own = gauge.note(data.len() / out_channels);
-            let block = drains.iter().map(|d| d.sync.block.load(Ordering::Relaxed)).fold(own, usize::max);
-            stats.block.store(block, Ordering::Relaxed);
-            let target_frames = target_fill(asked_frames, block, capacity_frames);
-            // An input that dropped frames has lost its place in time: empty the
-            // buffers and line them up again.
-            if drains.iter().any(|d| d.sync.resync.swap(false, Ordering::Relaxed)) {
-                for d in drains.iter_mut() {
-                    let all = d.frames();
-                    d.skip(all);
-                }
-                priming = true;
-            }
-            let fill = |drains: &[Drain]| drains.iter().map(Drain::frames).min().unwrap_or(0);
-            if priming && drains.iter().all(|d| d.frames() >= target_frames) {
-                align(&mut drains, frame_ns);
-                // The inputs ran while the output was getting ready. Start from the
-                // target fill, not from whatever piled up, or all of it stays as delay.
-                let extra = fill(&drains).saturating_sub(target_frames);
-                for d in drains.iter_mut() {
-                    d.skip(extra);
-                }
-                priming = false;
-            }
-            // If the output clock runs slow and the buffers pile up, drop the oldest
-            // frames from all of them alike, so latency does not grow.
-            let mut least = fill(&drains);
-            if !priming && least > target_frames * 2 {
-                for d in drains.iter_mut() {
-                    d.skip(least - target_frames);
-                }
-                least = target_frames;
-                stats.overruns.fetch_add(1, Ordering::Relaxed);
-            }
-            // Latency: when the frame about to be played was captured, against when it
-            // will play. If the two devices do not share a clock to compare, count
-            // what waits in the buffer instead.
-            if !priming {
-                let playback = i64::try_from(info.timestamp().playback.as_nanos()).ok();
-                let captured = drains.iter().filter_map(|d| d.head_ns(frame_ns)).min();
-                let measured = playback.zip(captured).map(|(p, c)| p - c).filter(|ns| (1..2_000_000_000).contains(ns));
-                stats.buffered.store(least, Ordering::Relaxed);
-                let buffered = (least as f64 * frame_ns) as i64;
-                stats.note_latency(measured.unwrap_or(buffered));
-            }
-            for frame in data.chunks_exact_mut(out_channels) {
-                let (mut l, mut r) = (0.0f32, 0.0f32);
-                if !priming && drains.iter().any(|d| d.frames() == 0) {
-                    priming = true;
-                    stats.underruns.fetch_add(1, Ordering::Relaxed);
-                }
-                if !priming {
-                    for d in drains.iter_mut() {
-                        l += d.consumer.pop().unwrap_or(0.0);
-                        r += d.consumer.pop().unwrap_or(0.0);
-                        d.popped += 1;
-                    }
-                }
-                Stats::note(&stats.out_peak[0], l);
-                Stats::note(&stats.out_peak[1], r);
-                for (i, s) in frame.iter_mut().enumerate() {
-                    *s = T::from_sample_(match i {
-                        0 => l,
-                        // With a 1-channel output, Ch2 is discarded.
-                        1 => r,
-                        _ => 0.0,
-                    });
-                }
+            let playback_ns = i64::try_from(info.timestamp().playback.as_nanos()).ok();
+            scratch.resize(data.len(), 0.0);
+            player.fill(&mut scratch, playback_ns);
+            for (out, &v) in data.iter_mut().zip(scratch.iter()) {
+                *out = T::from_sample_(v);
             }
         },
         move |e| {
@@ -793,7 +882,6 @@ where
     )?;
     Ok(stream)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -801,13 +889,15 @@ mod tests {
     #[test]
     fn buffer_fill_follows_the_block_size_of_the_devices() {
         // 20 ms at 48 kHz with ordinary 512-frame blocks: two blocks win narrowly.
-        assert_eq!(target_fill(960, 512, 32_768), 1024);
+        assert_eq!(target_fill(960, 512, 512, 32_768), 1024);
         // The same at 8 kHz: 160 frames would be less than one block.
-        assert_eq!(target_fill(160, 512, 32_768), 1024);
+        assert_eq!(target_fill(160, 512, 512, 32_768), 1024);
         // Small blocks leave the length that was asked for.
-        assert_eq!(target_fill(960, 128, 32_768), 960);
+        assert_eq!(target_fill(960, 128, 128, 32_768), 960);
         // Huge blocks cannot push the fill past a quarter of the buffer.
-        assert_eq!(target_fill(960, 16_384, 32_768), 8192);
+        assert_eq!(target_fill(960, 16_384, 16_384, 32_768), 8192);
+        // A small output block next to a larger input block: one of each.
+        assert_eq!(target_fill(0, 480, 128, 32_768), 608);
     }
 
     #[test]
