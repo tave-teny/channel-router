@@ -51,9 +51,10 @@ mod theme {
     pub const BLUE: Color32 = Color32::from_rgb(0x5a, 0xa9, 0xff);
 }
 
-/// What each output channel is for, in the order the receiving app sees them.
-const OUTPUT_CHANNELS: [(&str, &str); 2] = [("Ch 1", "Instrument"), ("Ch 2", "Computer audio")];
-/// Wire colors per output channel: amber for the instrument, blue for computer audio.
+/// The two output channels, named the way the receiving app numbers them. What each
+/// one carries is up to the user, so the names say nothing about it.
+const OUTPUT_CHANNELS: [&str; 2] = ["Ch 1", "Ch 2"];
+/// Wire colors per output channel, so crossing wires stay easy to follow.
 const WIRE_COLORS: [Color32; 2] = [theme::AMBER, theme::BLUE];
 
 const ROW_HEIGHT: f32 = 36.0;
@@ -812,10 +813,8 @@ impl App {
             // The wire ends in an arrowhead: sound flows into the output channel.
             let color = if self.settings.sources[ch].is_empty() { theme::IDLE } else { WIRE_COLORS[ch] };
             ui.painter().add(arrowhead(dot + vec2(4.0, 0.0), color));
-            let (name, purpose) = OUTPUT_CHANNELS[ch];
             let edge = rect.right() - PAD;
-            ui.painter().text(pos2(edge, y - 7.0), Align2::RIGHT_CENTER, purpose, font.clone(), theme::TEXT);
-            ui.painter().text(pos2(edge, y + 9.0), Align2::RIGHT_CENTER, name, small.clone(), theme::MUTED);
+            ui.painter().text(pos2(edge, y), Align2::RIGHT_CENTER, OUTPUT_CHANNELS[ch], font.clone(), theme::TEXT);
             let meter = Rect::from_min_size(pos2(dot.x + 22.0, y - 3.0), vec2(METER_W, 6.0));
             paint_meter(ui, meter, self.out_levels[ch]);
         }
