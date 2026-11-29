@@ -134,8 +134,12 @@ struct Settings {
     sources: [Vec<usize>; 2],
     sum: bool,
     /// Whether routing was on when the app was last used. It opens the same way.
-    /// Earlier versions kept "start when opened" here, which meant the same thing.
-    #[serde(default, alias = "start_on_launch")]
+    ///
+    /// It is stored under the name earlier versions used for "start when opened",
+    /// which meant much the same. Those versions refuse a settings file without that
+    /// name and then overwrite it with defaults, so going back to one, or running one
+    /// beside this version, would lose the user's choices.
+    #[serde(default, rename = "start_on_launch")]
     routing_on: bool,
     /// The output routing was last switched on with. If the output is another one
     /// when the app opens, routing waits for the user to look and switch it on.
