@@ -20,9 +20,9 @@ From top to bottom:
 - **The path.** Sound comes in on the left, from the inputs of your audio device, and
   goes out on the right, to the two channels the other app will hear. Each connection
   is drawn as a wire with an arrow. While routing is off the wires are dimmed.
-- **Settings.** **Open at sign-in** on Windows, and **Block size** where there is a
-  choice.
-- **Quit Channel Router**, on Windows, where closing the window does not end the app.
+- **Settings.** **Open at sign-in** (**Open at login** on macOS), and **Block size**
+  where there is a choice.
+- **Quit Channel Router**, because closing the window does not end the app.
 
 ## Finding the right channels
 
@@ -72,16 +72,18 @@ The app shows its name below the output channels: **CABLE Output** for VB-CABLE,
 
 ## Closing, quitting and leaving it running
 
-On Windows three things look like "stop", and they do different things:
+Three things look like "stop", and they do different things:
 
-- **Closing the window** hides it. Routing goes on. The app stays in the notification
-  area, next to the clock, and a Windows notification says so the first time.
+- **Closing the window** hides it. Routing goes on. On Windows the app stays in the
+  notification area, next to the clock, and a Windows notification says so the first
+  time. On macOS it stays in the menu bar and leaves the Dock.
 - **The switch** turns routing off. The app stays open.
 - **Quit Channel Router**, at the bottom of the window, ends the app and routing with
-  it. The notification-area icon has the same command in its menu.
+  it. The icon in the notification area or the menu bar has the same command in its
+  menu.
 
-To open the window again, click the icon in the notification area or start Channel
-Router again.
+To open the window again, use the icon (click it on Windows; choose **Open Channel
+Router** from its menu on macOS) or start Channel Router again.
 
 Only one copy of the app runs. If you start it while it is already running, it asks
 whether to close the running one and start again, or to keep it and show its window.
@@ -92,10 +94,9 @@ If you unplug your audio device, the app shows **Waiting for the device** and st
 routing again by itself when the device is back.
 
 Tick **Open at sign-in** to have the app start hidden in the notification area when
-you sign in to Windows. If routing was on when you last used it, it begins right away.
-Then you never have to open the app before practicing.
-
-On macOS, closing the window quits the app.
+you sign in to Windows; on macOS the setting is called **Open at login** and the app
+starts hidden in the menu bar. If routing was on when you last used it, it begins
+right away. Then you never have to open the app before practicing.
 
 ## When the instrument and the computer audio are on different devices
 

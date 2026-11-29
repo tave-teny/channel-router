@@ -491,6 +491,251 @@ mod single_instance {
     }
 }
 
+/// What macOS adds when the app is started while it is already running, and how a
+/// later copy talks to the running one. The running copy listens on a socket next to
+/// the settings; a later copy asks it to show its window or to quit. Telling whether
+/// a copy is running is `claim_instance`, the same on every system.
+#[cfg(target_os = "macos")]
+mod single_instance {
+    use std::ffi::c_void;
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use eframe::egui;
+
+    fn socket_path() -> Option<PathBuf> {
+        super::settings_path().map(|p| p.with_file_name("instance.sock"))
+    }
+
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    }
+
+    /// Runs `work` on the main thread, where the window system has to be used.
+    fn on_main_thread(work: impl FnOnce() + Send + 'static) {
+        extern "C" fn run(context: *mut c_void) {
+            let work = unsafe { Box::from_raw(context.cast::<Box<dyn FnOnce() + Send>>()) };
+            work();
+        }
+        let boxed: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(work));
+        unsafe { dispatch_async_f(&raw const _dispatch_main_q, Box::into_raw(boxed).cast(), run) };
+    }
+
+    /// Asks whether to close the running copy and start again. False keeps it.
+    pub fn ask_to_replace() -> bool {
+        let script = "display dialog \"Channel Router is already running.\" & return & return & \
+                      \"Close it and start again, or keep it and show its window?\" \
+                      with title \"Channel Router\" buttons {\"Close and Start Again\", \"Keep It\"} \
+                      default button \"Keep It\"";
+        std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", script])
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("Close and Start Again"))
+    }
+
+    /// Lets a later copy ask this one to show its window or to quit. Quitting goes the
+    /// same way as the Quit in the app's own menu, so the app ends in an orderly way.
+    pub fn listen(ctx: &egui::Context, quit: Arc<AtomicBool>) {
+        let Some(path) = socket_path() else { return };
+        // This copy holds the lock, so a socket left there belongs to nobody.
+        let _ = std::fs::remove_file(&path);
+        let Ok(listener) = UnixListener::bind(&path) else { return };
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                let mut request = String::new();
+                let _ = stream.read_to_string(&mut request);
+                if request.trim() == "quit" {
+                    quit.store(true, Ordering::Relaxed);
+                }
+                // Either way the window comes up: to be seen, or so that the app's
+                // loop runs and sees `quit`.
+                let ctx = ctx.clone();
+                on_main_thread(move || {
+                    super::tray::set_window_visible(true);
+                    ctx.request_repaint();
+                });
+            }
+        });
+    }
+
+    /// Sends a request to the running copy. False if it is not listening.
+    pub fn request(what: &str) -> bool {
+        let Some(path) = socket_path() else { return false };
+        UnixStream::connect(path).and_then(|mut s| s.write_all(what.as_bytes())).is_ok()
+    }
+
+    /// Closes the running copy: asks it to quit, and after a few seconds ends it by
+    /// force. `note` is what that copy wrote into the lock file; its second line is
+    /// the process ID.
+    pub fn end_running(note: &str) {
+        let asked = request("quit");
+        let Some(pid) = note.lines().nth(1).and_then(|l| l.trim().parse::<u32>().ok()) else { return };
+        let alive = || std::process::Command::new("/bin/kill").args(["-0", &pid.to_string()]).output().is_ok_and(|o| o.status.success());
+        let mut waited = Duration::ZERO;
+        while asked && alive() && waited < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(100));
+            waited += Duration::from_millis(100);
+        }
+        if alive() {
+            let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+        }
+    }
+}
+
+/// The menu bar icon, its menu, and showing and hiding the window.
+#[cfg(target_os = "macos")]
+mod tray {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use eframe::egui;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+
+    /// Shows or hides the app window. Hidden, the app also leaves the Dock, so the
+    /// menu bar icon is the one place to find it; the rest of the app keeps running.
+    /// Has to be called on the main thread.
+    pub fn set_window_visible(visible: bool) {
+        let Some(main) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(main);
+        // The menu bar icon is a window too; only the app's own window is touched.
+        let windows = app.windows();
+        let own = windows.iter().filter(|w| w.title().to_string() == super::WINDOW_TITLE);
+        if visible {
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            for window in own {
+                window.makeKeyAndOrderFront(None);
+            }
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        } else {
+            for window in own {
+                window.orderOut(None);
+            }
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        }
+    }
+
+    /// The app icon at the size the menu bar shows.
+    fn icon() -> Option<Icon> {
+        let image = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-32.png")).ok()?;
+        Icon::from_rgba(image.rgba, image.width, image.height).ok()
+    }
+
+    /// Creates the icon. Clicking it opens its menu, which opens the window or quits.
+    /// `quit` is raised when the user chooses Quit.
+    pub fn create(ctx: &egui::Context, quit: Arc<AtomicBool>) -> Option<TrayIcon> {
+        let open = MenuItem::new("Open Channel Router", true, None);
+        let exit = MenuItem::new("Quit Channel Router", true, None);
+        let menu = Menu::new();
+        menu.append(&open).ok()?;
+        menu.append(&exit).ok()?;
+        let (open_id, exit_id) = (open.id().clone(), exit.id().clone());
+
+        let menu_ctx = ctx.clone();
+        let on_menu: Arc<dyn Fn(MenuEvent) + Send + Sync> = Arc::new(move |event: MenuEvent| {
+            if event.id == exit_id {
+                quit.store(true, Ordering::Relaxed);
+            }
+            if event.id == open_id || event.id == exit_id {
+                // Quitting also shows the window, so the app's own loop wakes up and
+                // closes it.
+                set_window_visible(true);
+                menu_ctx.request_repaint();
+            }
+        });
+        MenuEvent::set_event_handler(Some(on_menu));
+
+        TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip(super::WINDOW_TITLE)
+            .with_icon(icon()?)
+            .build()
+            .ok()
+    }
+}
+
+/// Starting the app when the user logs in to the Mac: a launch agent, which is a small
+/// file in the user's Library that names the program to start.
+#[cfg(target_os = "macos")]
+mod login {
+    use std::path::PathBuf;
+
+    const LABEL: &str = "io.github.tave-teny.channel-router";
+
+    fn agent_path() -> Option<PathBuf> {
+        let home = std::env::var_os("HOME")?;
+        Some(PathBuf::from(home).join("Library/LaunchAgents").join(format!("{LABEL}.plist")))
+    }
+
+    /// The program the agent starts, if there is an agent.
+    fn registered() -> Option<String> {
+        let text = std::fs::read_to_string(agent_path()?).ok()?;
+        let after = text.split("<key>ProgramArguments</key>").nth(1)?;
+        let start = after.find("<string>")? + "<string>".len();
+        let end = after[start..].find("</string>")? + start;
+        Some(after[start..end].replace("&amp;", "&"))
+    }
+
+    pub fn is_enabled() -> bool {
+        agent_path().is_some_and(|p| p.exists())
+    }
+
+    /// Adds or removes the agent. Returns whether it worked. It takes effect at the
+    /// next login.
+    pub fn set_enabled(enabled: bool) -> bool {
+        let Some(path) = agent_path() else { return false };
+        if !enabled {
+            return !path.exists() || std::fs::remove_file(path).is_ok();
+        }
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let exe = exe.display().to_string().replace('&', "&amp;").replace('<', "&lt;");
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>{flag}</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>
+"#,
+            flag = super::MINIMIZED_FLAG
+        );
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(path, plist).is_ok()
+    }
+
+    /// Points the agent at this copy of the app when the program it names is gone:
+    /// the app was moved, or a copy run from another folder was deleted.
+    pub fn repair() {
+        if registered().is_some_and(|program| !std::path::Path::new(&program).exists()) {
+            set_enabled(true);
+        }
+    }
+}
+
 /// The notification-area icon, its menu, and showing and hiding the window.
 #[cfg(windows)]
 mod tray {
@@ -744,9 +989,9 @@ struct App {
     /// Whether the user was already told that closing the window keeps the app running.
     #[cfg(windows)]
     close_notified: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     tray: Option<tray_icon::TrayIcon>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     open_at_login: bool,
     /// True when the driver of the app's own virtual device is installed.
     own_installed: bool,
@@ -771,6 +1016,8 @@ impl App {
         let quit = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         single_instance::listen_for_quit(ctx, quit.clone());
+        #[cfg(target_os = "macos")]
+        single_instance::listen(ctx, quit.clone());
         let mut app = App {
             saved: settings.clone(),
             settings,
@@ -788,9 +1035,9 @@ impl App {
             resume_at: None,
             #[cfg(windows)]
             close_notified: false,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             tray: tray::create(ctx, quit.clone()),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             open_at_login: {
                 // A sign-in entry left behind by a copy that no longer exists is
                 // taken over before it is read.
@@ -1546,10 +1793,14 @@ impl App {
         let quiet = |text: &str| egui::RichText::new(text).color(theme::MUTED);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if ui
-                .checkbox(&mut self.open_at_login, quiet("Open at sign-in"))
-                .on_hover_text("Start hidden in the notification area when you sign in to Windows")
+                .checkbox(&mut self.open_at_login, quiet(if cfg!(windows) { "Open at sign-in" } else { "Open at login" }))
+                .on_hover_text(if cfg!(windows) {
+                    "Start hidden in the notification area when you sign in to Windows"
+                } else {
+                    "Start hidden in the menu bar when you log in to this Mac"
+                })
                 .changed()
             {
                 if !login::set_enabled(self.open_at_login) {
@@ -1598,7 +1849,7 @@ impl App {
         // The life of the app, on the last line. Closing the window only hides it, so
         // the line says so, and ending the app sits beside the sentence that explains
         // why it needs a button of its own.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.tray.is_some() {
             ui.add_space(10.0);
             ui.separator();
@@ -1627,8 +1878,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Started at sign-in: go straight to the notification area.
-        #[cfg(windows)]
+        // Started at sign-in: go straight to the notification area or the menu bar.
+        #[cfg(any(windows, target_os = "macos"))]
         if self.hide_frames > 0 && self.tray.is_some() {
             self.hide_frames -= 1;
             tray::set_window_visible(false);
@@ -1644,12 +1895,13 @@ impl eframe::App for App {
             }
         }
 
-        // Closing the window hides it; the notification-area menu quits.
-        #[cfg(windows)]
+        // Closing the window hides it; the menu of the icon quits.
+        #[cfg(any(windows, target_os = "macos"))]
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             tray::set_window_visible(false);
             // Once each time the app runs is enough to learn where it went.
+            #[cfg(windows)]
             if let (Some(tray), false) = (&self.tray, self.close_notified) {
                 tray::notify_still_running(tray);
                 self.close_notified = true;
@@ -1731,7 +1983,8 @@ impl eframe::App for App {
 enum Instance {
     /// It is. The lock, when there is one, has to be kept for as long as the app runs.
     Only(Option<std::fs::File>),
-    /// Another copy is already running. It left a note saying where its program is.
+    /// Another copy is already running. It left a note: where its program is, and on
+    /// a second line its process ID.
     Second(String),
 }
 
@@ -1760,35 +2013,41 @@ fn claim_instance() -> Instance {
             Instance::Second(running)
         }
         _ => {
-            // Note where this copy lives, so a later start can bring it to the front.
+            // Note where this copy lives and which process it is, so a later start can
+            // bring it to the front or close it.
             let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
-            let _ = file.set_len(0).and_then(|()| file.write_all(exe.as_bytes()));
+            let note = format!("{exe}\n{}\n", std::process::id());
+            let _ = file.set_len(0).and_then(|()| file.write_all(note.as_bytes()));
             Instance::Only(Some(file))
         }
     }
 }
 
-/// Brings the window of the copy that is already running to the front. `program` is
-/// where that copy said its program is.
-fn show_running_instance(program: &str) {
+/// Brings the window of the copy that is already running to the front. `note` is
+/// what that copy wrote into the lock file.
+fn show_running_instance(note: &str) {
     #[cfg(windows)]
     {
-        let _ = program;
+        let _ = note;
         tray::set_window_visible(true);
     }
-    // On macOS, opening the app bundle a running copy came from brings that copy to
-    // the front. A copy that was started outside a bundle is left alone.
+    // On macOS the running copy is asked to show its window, which may be hidden. A
+    // copy too old to listen is brought to the front by opening the app bundle it
+    // came from, if it came from one.
     #[cfg(target_os = "macos")]
-    if let Some(end) = program.find(".app/") {
-        let _ = std::process::Command::new("/usr/bin/open").arg(&program[..end + 4]).status();
+    if !single_instance::request("show") {
+        let program = note.lines().next().unwrap_or("");
+        if let Some(end) = program.find(".app/") {
+            let _ = std::process::Command::new("/usr/bin/open").arg(&program[..end + 4]).status();
+        }
     }
     #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = program;
+    let _ = note;
 }
 
 /// Decides what a start does when another copy is already running. `None` means this
 /// copy ends; otherwise it has taken the place of the other and holds the lock.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn second_start(program: &str, minimized: bool) -> Option<Option<std::fs::File>> {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
     let quiet = has(EXIT_IF_RUNNING_FLAG) || minimized;
@@ -1800,7 +2059,10 @@ fn second_start(program: &str, minimized: bool) -> Option<Option<std::fs::File>>
         }
         return None;
     }
+    #[cfg(windows)]
     single_instance::end_running();
+    #[cfg(target_os = "macos")]
+    single_instance::end_running(program);
     // The lock is free once the other copy is gone.
     let until = std::time::Instant::now() + Duration::from_secs(6);
     loop {
@@ -1814,7 +2076,7 @@ fn second_start(program: &str, minimized: bool) -> Option<Option<std::fs::File>>
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 fn second_start(program: &str, minimized: bool) -> Option<Option<std::fs::File>> {
     if !minimized {
         show_running_instance(program);
@@ -1823,12 +2085,13 @@ fn second_start(program: &str, minimized: bool) -> Option<Option<std::fs::File>>
 }
 
 fn main() -> eframe::Result {
-    // At sign-in the app starts hidden; its notification-area icon opens the window.
-    let minimized = cfg!(windows) && std::env::args().any(|a| a == MINIMIZED_FLAG);
+    // At sign-in the app starts hidden; its icon in the notification area or the menu
+    // bar opens the window.
+    let minimized = cfg!(any(windows, target_os = "macos")) && std::env::args().any(|a| a == MINIMIZED_FLAG);
     // Only one copy runs. What a second start does: it ends, and shows the window of
-    // the running copy, which may be hidden. On Windows the user can also have it
-    // close the running copy and take its place; see `second_start`. The quiet start
-    // at sign-in never asks and never shows anything.
+    // the running copy, which may be hidden. The user can also have it close the
+    // running copy and take its place; see `second_start`. The quiet start at sign-in
+    // never asks and never shows anything.
     let _lock = match claim_instance() {
         Instance::Only(lock) => lock,
         Instance::Second(program) => match second_start(&program, minimized) {

@@ -192,7 +192,8 @@ quit the app with **Quit Channel Router**, then delete its folder and the Start
 menu shortcut. Settings are in `%APPDATA%\channel-router`.
 VB-CABLE is removed with its own setup program (**Remove Driver**).
 
-**macOS:** delete **Channel Router.app** from `/Applications`. Settings are in
+**macOS:** untick **Open at login**, quit the app with **Quit Channel Router**, then
+delete **Channel Router.app** from `/Applications`. Settings are in
 `~/Library/Application Support/channel-router`. If you used the installer, remove the
 driver too, in Terminal:
 

@@ -95,10 +95,11 @@ open it, routing switches itself on after a few seconds. It stays off if the out
 not the one from last time, or if the output is a real one such as speakers; then you
 switch it on yourself. Changes to the wiring apply immediately while it is routing.
 
-On Windows, closing the window keeps the app routing from the notification area; end
-it with **Quit Channel Router** in the window or on its icon there. If the audio
-device is unplugged, routing resumes by itself when it is back. **Open at sign-in**
-starts the app hidden when you sign in.
+Closing the window keeps the app routing from the notification area on Windows and
+from the menu bar on macOS; end it with **Quit Channel Router** in the window or on
+its icon there. If the audio device is unplugged, routing resumes by itself when it is
+back. **Open at sign-in** (**Open at login** on macOS) starts the app hidden when you
+sign in.
 
 [Using Channel Router](docs/using.md) has the details and the troubleshooting.
 

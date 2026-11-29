@@ -77,10 +77,10 @@ Confirmed:
   real one or is not the one from last time; then the user switches it on.
 - Routing is switched off and on with one switch. There are no Start and Stop buttons:
   opening the app is what starts routing.
-- On Windows only one copy of the app runs.
-- On Windows the app stays in the notification area when its window is closed, comes
-  back by itself after a device was unplugged, and can open hidden at sign-in. On
-  macOS, closing the window quits; the same behavior there is undecided.
+- Only one copy of the app runs.
+- The app stays in the notification area (Windows) or the menu bar (macOS) when its
+  window is closed, comes back by itself after a device was unplugged, and can open
+  hidden when the user signs in.
 - A command-line tool, `channel-router-cli`, runs the same engine and adds diagnostics.
 - The interface is English only. Documentation, code comments and commit messages are
   English.
