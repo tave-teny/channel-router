@@ -1,6 +1,6 @@
 # Tests the Windows installer from a clean state, the way a new user meets it.
 #
-#   pwsh packaging\windows\test-install.ps1 -Version 0.2.0-rc2      a published release
+#   pwsh packaging\windows\test-install.ps1 -Version 0.2.0          a release, published or still a draft
 #   pwsh packaging\windows\test-install.ps1 -Setup .\channel-router-windows-x64-setup.exe
 #
 # It removes Channel Router and VB-CABLE, runs the installer with the VB-CABLE option
@@ -30,8 +30,16 @@ if (-not $Setup) {
     if (-not $Version) { throw 'Give -Version (for example 0.2.0-rc2) or -Setup (a path).' }
     $Setup = Join-Path $work "setup-$Version.exe"
     $url = "https://github.com/tave-teny/channel-router/releases/download/v$Version/channel-router-windows-x64-setup.exe"
-    Step "Downloading $url"
-    Invoke-WebRequest $url -OutFile $Setup
+    Step "Downloading the installer of v$Version"
+    # A release that is still a draft has no public address. The GitHub
+    # command-line tool can fetch them for someone with access to the repository.
+    try {
+        Invoke-WebRequest $url -OutFile $Setup
+    } catch {
+        'not public; asking gh for the draft'
+        gh release download "v$Version" --repo tave-teny/channel-router --pattern channel-router-windows-x64-setup.exe --output $Setup --clobber
+        if ($LASTEXITCODE -ne 0) { throw 'Could not download the installer.' }
+    }
 }
 $Setup = (Resolve-Path $Setup).Path
 "Installer: $Setup  ($([Math]::Round((Get-Item $Setup).Length / 1MB, 1)) MB)"

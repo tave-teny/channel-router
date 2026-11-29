@@ -1,8 +1,9 @@
 name: Release
 
-# Pushing a tag such as v0.1.0 builds both platforms and publishes a release with
-# the files the guide and the install scripts point to. Check the commit on the
-# `release` branch first; see ci.yml.
+# Pushing a tag such as v0.1.0 builds both platforms and puts the files the guide and
+# the install scripts point to into a draft release. Check the commit on the
+# `release` branch first; see ci.yml. Publishing the draft, after testing it, is done
+# by hand; see the last step.
 on:
   push:
     tags: ["v*"]
@@ -109,11 +110,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # A tag with a hyphen, such as v0.2.0-rc1, is a trial: it is published as
-          # a pre-release, so "latest" keeps pointing at the last full release.
+          # Every release starts as a draft, which only people with access to the
+          # repository can see. Test the files of the draft, then publish it; what
+          # goes public is exactly what was tested.
+          #
+          #   packaging/macos/test-install.sh 0.2.0
+          #   pwsh packaging\windows\test-install.ps1 -Version 0.2.0
+          #   gh release edit v0.2.0 --draft=false
+          #
+          # A tag with a hyphen, such as v0.2.0-rc1, is a test version meant for the
+          # public. Once published it shows as a pre-release, and "latest" keeps
+          # pointing at the last full release.
           case "$GITHUB_REF_NAME" in
-            *-*) kind="--prerelease" ;;
-            *) kind="--latest" ;;
+            *-*) kind="--draft --prerelease" ;;
+            *) kind="--draft" ;;
           esac
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \

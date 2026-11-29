@@ -3,7 +3,8 @@ name: CI
 # Everyday pushes to main are not built. Before a release, push the commit to the
 # `release` branch (git push origin main:release); this builds, tests and packages
 # it on both platforms. When that passes, tag the same commit (v0.2.0) and the
-# Release workflow publishes it. It can also be started by hand from the Actions tab.
+# Release workflow builds a draft release from it, to be tested and then published.
+# It can also be started by hand from the Actions tab.
 on:
   push:
     branches: [release]

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests the macOS installer from a clean state, the way a new user meets it.
 #
-#   sh packaging/macos/test-install.sh 0.2.0-rc2                     a published release
+#   sh packaging/macos/test-install.sh 0.2.0                         a release, published or still a draft
 #   sh packaging/macos/test-install.sh ./channel-router-macos.pkg    a file
 #
 # It removes Channel Router and its audio driver, runs the installer, and reports
@@ -39,8 +39,14 @@ if [ -f "$1" ]; then
 else
     pkg="$work/channel-router-macos-$1.pkg"
     url="https://github.com/$repo/releases/download/v$1/channel-router-macos.pkg"
-    step "Downloading $url"
-    curl -fL --progress-bar -o "$pkg" "$url"
+    step "Downloading channel-router-macos.pkg of v$1"
+    # A release that is still a draft has no public address. The GitHub
+    # command-line tool can fetch them for someone with access to the repository.
+    rm -f "$pkg"
+    if ! curl -fsL -o "$pkg" "$url"; then
+        echo "not public; asking gh for the draft"
+        gh release download "v$1" --repo "$repo" --pattern channel-router-macos.pkg --output "$pkg"
+    fi
 fi
 echo "Installer: $pkg  ($(du -h "$pkg" | cut -f1 | tr -d ' '))"
 
