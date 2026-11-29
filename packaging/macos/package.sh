@@ -37,8 +37,9 @@ trap 'rm -rf "$work"' EXIT
 
 app_name="Channel Router.app"
 app="$work/app/$app_name"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin_dir/channel-router" "$bin_dir/channel-router-cli" "$app/Contents/MacOS/"
+cp "$root/assets/icon.icns" "$app/Contents/Resources/"
 sed "s/@VERSION@/$version/g" "$root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 if [ -n "${SIGN_IDENTITY:-}" ]; then
     # The command-line tool first, then the app around it. Both record sound, which

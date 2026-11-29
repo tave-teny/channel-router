@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Three inputs on the left, two outputs on the right: the two upper inputs
+       share one output, the lower one crosses over to the other.
+       make-icons.ps1 draws the same shapes into the .ico, .icns and .png files. -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="#1d1f23"/>
+  <g fill="none" stroke-linecap="round">
+    <path d="M66 70 C128 70 128 160 190 160" stroke="#8b919b" stroke-width="16"/>
+    <path d="M66 128 C128 128 128 160 190 160" stroke="#8b919b" stroke-width="16"/>
+    <path d="M66 186 C128 186 128 96 190 96" stroke="#1d1f23" stroke-width="34"/>
+    <path d="M66 186 C128 186 128 96 190 96" stroke="#f2f3f5" stroke-width="16"/>
+  </g>
+  <circle cx="66" cy="70" r="17" fill="#8b919b"/>
+  <circle cx="66" cy="128" r="17" fill="#8b919b"/>
+  <circle cx="66" cy="186" r="17" fill="#f2f3f5"/>
+  <circle cx="190" cy="96" r="21" fill="#f2f3f5"/>
+  <circle cx="190" cy="160" r="21" fill="#8b919b"/>
+</svg>

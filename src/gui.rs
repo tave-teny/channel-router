@@ -386,25 +386,10 @@ mod tray {
         }
     }
 
-    /// A green dot on a dark disc, drawn here so the app ships without image files.
+    /// The app icon at the size the notification area shows.
     fn icon() -> Option<Icon> {
-        const SIZE: i32 = 32;
-        let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-                let d = (dx * dx + dy * dy).sqrt();
-                let pixel: [u8; 4] = if d <= 7.0 {
-                    [0x3e, 0xcf, 0x8e, 0xff]
-                } else if d <= 14.5 {
-                    [0x1d, 0x1f, 0x23, 0xff]
-                } else {
-                    [0, 0, 0, 0]
-                };
-                rgba.extend_from_slice(&pixel);
-            }
-        }
-        Icon::from_rgba(rgba, SIZE as u32, SIZE as u32).ok()
+        let image = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-32.png")).ok()?;
+        Icon::from_rgba(image.rgba, image.width, image.height).ok()
     }
 
     /// Creates the icon. Clicking it opens the window; its menu opens the window or
@@ -1453,13 +1438,16 @@ impl eframe::App for App {
 fn main() -> eframe::Result {
     // At sign-in the app starts hidden; its notification-area icon opens the window.
     let minimized = cfg!(windows) && std::env::args().any(|a| a == MINIMIZED_FLAG);
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(WINDOW_TITLE)
-            .with_inner_size([800.0, 392.0])
-            .with_min_inner_size([720.0, 360.0]),
-        ..Default::default()
-    };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(WINDOW_TITLE)
+        .with_inner_size([800.0, 392.0])
+        .with_min_inner_size([720.0, 360.0]);
+    // The icon of the window itself: the title bar and the taskbar. On macOS the app
+    // bundle's icon is used instead.
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png")) {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native(WINDOW_TITLE, options, Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, minimized)))))
 }
 
