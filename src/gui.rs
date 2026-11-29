@@ -489,6 +489,58 @@ struct BlockRange {
     range: Option<(u32, u32)>,
 }
 
+/// How often to look for devices while nothing is being chosen, and while a list of
+/// devices is open.
+const SCAN_IDLE: Duration = Duration::from_secs(3);
+const SCAN_WHILE_CHOOSING: Duration = Duration::from_secs(1);
+
+/// The devices that can be opened right now: inputs, then outputs.
+fn scan_devices() -> (Vec<DeviceInfo>, Vec<DeviceInfo>) {
+    let mut inputs = engine::input_devices().unwrap_or_default();
+    let mut outputs = engine::output_devices().unwrap_or_default();
+    inputs.retain(|d| d.error.is_none());
+    outputs.retain(|d| d.error.is_none());
+    (inputs, outputs)
+}
+
+/// Looks for devices on a thread of its own, because asking the system can take a
+/// moment and the window must not stall. The window asks; the answer is picked up on
+/// a later frame.
+struct DeviceScan {
+    requests: std::sync::mpsc::Sender<()>,
+    found: Arc<std::sync::Mutex<Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)>>>,
+    asked: std::time::Instant,
+}
+
+impl DeviceScan {
+    fn new(ctx: &egui::Context) -> Self {
+        let (requests, inbox) = std::sync::mpsc::channel::<()>();
+        let found = Arc::new(std::sync::Mutex::new(None));
+        let (shared, ctx) = (found.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("device-scan".into()).spawn(move || {
+            while inbox.recv().is_ok() {
+                // Several requests may have piled up; one look answers them all.
+                while inbox.try_recv().is_ok() {}
+                *shared.lock().unwrap() = Some(scan_devices());
+                ctx.request_repaint();
+            }
+        });
+        DeviceScan { requests, found, asked: std::time::Instant::now() }
+    }
+
+    /// Asks for a fresh look, unless one was asked for less than `every` ago.
+    fn ask(&mut self, every: Duration) {
+        if self.asked.elapsed() >= every {
+            self.asked = std::time::Instant::now();
+            let _ = self.requests.send(());
+        }
+    }
+
+    fn take(&mut self) -> Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)> {
+        self.found.lock().unwrap().take()
+    }
+}
+
 struct App {
     settings: Settings,
     saved: Settings,
@@ -519,6 +571,8 @@ struct App {
     block_range_of: String,
     block_lookups: (std::sync::mpsc::Sender<BlockRange>, std::sync::mpsc::Receiver<BlockRange>),
     ctx: egui::Context,
+    /// Looks for devices in the background, so the lists keep up with what is plugged in.
+    scan: DeviceScan,
     /// Keeps the app's own virtual device present. Dropping it takes the device away.
     own: Option<own_device::Holder>,
 }
@@ -551,6 +605,7 @@ impl App {
             block_range_of: String::new(),
             block_lookups: std::sync::mpsc::channel(),
             ctx: ctx.clone(),
+            scan: DeviceScan::new(ctx),
             own: None,
             quit,
         };
@@ -588,10 +643,31 @@ impl App {
             self.own_installed = true;
             self.sync_own_device();
         }
-        self.inputs = engine::input_devices().unwrap_or_default();
-        self.outputs = engine::output_devices().unwrap_or_default();
-        self.inputs.retain(|d| d.error.is_none());
-        self.outputs.retain(|d| d.error.is_none());
+        let (inputs, outputs) = scan_devices();
+        self.apply_devices(inputs, outputs);
+    }
+
+    /// Keeps the device lists current while the window is in use: asks the background
+    /// scan for a fresh look every few seconds, more often while a list is open, and
+    /// takes over what it found.
+    fn follow_devices(&mut self) {
+        let every = if self.ctx.any_popup_open() { SCAN_WHILE_CHOOSING } else { SCAN_IDLE };
+        self.scan.ask(every);
+        if let Some((inputs, outputs)) = self.scan.take() {
+            let same = |a: &[DeviceInfo], b: &[DeviceInfo]| {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (&x.name, x.channels, x.sample_rate) == (&y.name, y.channels, y.sample_rate))
+            };
+            if !same(&inputs, &self.inputs) || !same(&outputs, &self.outputs) {
+                self.apply_devices(inputs, outputs);
+            }
+        }
+        self.ctx.request_repaint_after(every);
+    }
+
+    /// Takes over freshly found devices and settles which output to use.
+    fn apply_devices(&mut self, inputs: Vec<DeviceInfo>, outputs: Vec<DeviceInfo>) {
+        self.inputs = inputs;
+        self.outputs = outputs;
         // Debug builds can pretend no virtual cable is installed, to look at that state.
         if cfg!(debug_assertions) && std::env::var_os("CHANNEL_ROUTER_PRETEND_NO_CABLE").is_some() {
             self.outputs.retain(|d| !engine::is_virtual_cable(&d.name));
@@ -1291,6 +1367,7 @@ impl eframe::App for App {
             }
         }
 
+        self.follow_devices();
         let state = self.service.state();
         self.update_meters(&state);
         let mut remap = key_remap;
