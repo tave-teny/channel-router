@@ -10,7 +10,7 @@ set -eu
 
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:-$here/../target/driver}"
-version="1.0.0"
+version="1.1.0"
 bundle_id="io.github.tave-teny.channel-router.driver"
 bundle="$out/ChannelRouter.driver"
 

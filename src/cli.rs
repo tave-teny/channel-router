@@ -54,6 +54,9 @@ enum Cmd {
         /// Exit after this many seconds instead of waiting for Ctrl+C
         #[arg(long)]
         seconds: Option<u64>,
+        /// Only say whether the driver is installed and loaded; do not show the device
+        #[arg(long)]
+        check: bool,
     },
     /// Start routing (stop with Ctrl+C)
     Run {
@@ -97,7 +100,7 @@ fn main() -> Result<()> {
         Cmd::List => list(),
         Cmd::Probe { input, output, level_db, no_raw } => probe(&input, &output, level_db, no_raw),
         Cmd::Lag { input, output, level_db } => lag(&input, &output, level_db),
-        Cmd::Device { seconds } => device(seconds),
+        Cmd::Device { seconds, check } => device(seconds, check),
         Cmd::Run { input, input2, output, ch1, ch2, sum, buffer_ms, block_frames, no_raw, seconds } => {
             let inputs: Vec<String> = std::iter::once(input).chain(input2).collect();
             run(inputs, output, &ch1, &ch2, sum, buffer_ms, block_frames, no_raw, seconds)
@@ -129,9 +132,13 @@ fn list() -> Result<()> {
     Ok(())
 }
 
-fn device(seconds: Option<u64>) -> Result<()> {
+fn device(seconds: Option<u64>, check: bool) -> Result<()> {
     if !own_device::installed() {
         bail!("the Channel Router audio driver is not installed");
+    }
+    if check {
+        println!("The Channel Router audio driver is installed and loaded.");
+        return Ok(());
     }
     let _holder = own_device::Holder::start().context("cannot turn the device on")?;
     println!("{} is showing. Press Ctrl+C to take it away.", own_device::DEVICE_NAME);

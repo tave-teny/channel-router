@@ -25,6 +25,9 @@ step() { printf '\n== %s\n' "$1"; }
 yes_no() { if "$@" > /dev/null 2>&1; then echo yes; else echo no; fi; }
 # The driver runs in a helper process of its own once the audio service loaded it.
 driver_loaded() { pgrep -f "Core Audio Driver \(ChannelRouter.driver\)" > /dev/null; }
+# The audio service has finished starting when the app can reach the driver; the
+# helper process shows up a moment before that. This only asks, it changes nothing.
+driver_ready() { "$cli" device --check > /dev/null 2>&1; }
 # How many devices named "Channel Router" the app sees, counting inputs and outputs.
 devices() { "$cli" list 2> /dev/null | grep -c "Channel Router" || true; }
 wait_for() {   # <seconds> <command...>: waits until the command succeeds
@@ -74,6 +77,9 @@ echo "driver loaded: $(yes_no driver_loaded)"
 step "Running the installer"
 sudo installer -pkg "$pkg" -target / 2>&1 | sed 's/^/  /'
 wait_for 15 driver_loaded
+wait_for 15 driver_ready
+# Let the audio service and the apps that follow it settle after the restart.
+sleep 5
 
 step "After the install"
 installed=$(yes_no test -x "$app/Contents/MacOS/channel-router")
@@ -93,12 +99,15 @@ leaves=no
 if [ "$installed" = yes ] && [ "$loaded" = yes ]; then
     at_rest=$(devices)
     echo "while nothing holds it: $at_rest (expected 0)"
-    "$cli" device --seconds 4 > /dev/null 2>&1 &
-    sleep 2
+    # One appearance and one disappearance, each given time: the driver spaces
+    # them out, and showing and hiding the device in a hurry is hard on the audio
+    # service.
+    "$cli" device --seconds 6 > /dev/null 2>&1 &
+    sleep 3
     held=$(devices)
     echo "while the app holds it: $held (expected 2: an input and an output)"
     wait
-    sleep 1
+    sleep 4
     after=$(devices)
     echo "after the app let go: $after (expected 0)"
     [ "$at_rest" -eq 0 ] && [ "$held" -eq 2 ] && appears=yes

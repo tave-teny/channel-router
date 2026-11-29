@@ -285,9 +285,53 @@ static Boolean                      gBox_Acquired                       = kBox_A
 #define                             kBox_Name                           "BlackHole Box"
 #endif
 
+//	Channel Router: however often an app acquires and releases the box, the device
+//	appears or disappears at most once in this many milliseconds. Every change makes
+//	the audio server and every app that listens rebuild their device lists; changes in
+//	quick succession have left the audio server unresponsive.
+#ifndef kBox_MinChangeIntervalMs
+#define                             kBox_MinChangeIntervalMs            1500
+#endif
+
 #if kBox_AppControlled
+//	what the app last asked for; gBox_Acquired is what is in effect
+static Boolean                      gBox_Wanted                         = false;
 static UInt64                       gBox_LastKeepAlive                  = 0;
+static UInt64                       gBox_LastChange                     = 0;
 static dispatch_source_t            gBox_Watchdog                       = NULL;
+//	every change of gBox_Acquired, and the notifications about it, happen on this
+//	serial queue, never on the thread that serves a request of the audio server
+static dispatch_queue_t             gBox_Queue                          = NULL;
+
+//	Channel Router: brings gBox_Acquired in line with what the app wants. The app wants
+//	the box while its last request was to acquire it and its keep-alives still arrive.
+//	Runs on gBox_Queue: after every request, and a few times a second so that a change
+//	that had to wait, or a missing keep-alive, is acted on.
+static void	Box_ApplyWanted(void)
+{
+	Boolean theBoxChanged = false;
+	UInt64 theNow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	pthread_mutex_lock(&gPlugIn_StateMutex);
+	Boolean theBoxIsWanted = gBox_Wanted && ((theNow - gBox_LastKeepAlive) <= ((UInt64)kBox_KeepAliveSeconds * NSEC_PER_SEC));
+	Boolean theChangeIsDue = (gBox_LastChange == 0) || ((theNow - gBox_LastChange) >= ((UInt64)kBox_MinChangeIntervalMs * NSEC_PER_MSEC));
+	if((theBoxIsWanted != gBox_Acquired) && theChangeIsDue)
+	{
+		gBox_Acquired = theBoxIsWanted;
+		gBox_LastChange = theNow;
+		theBoxChanged = true;
+	}
+	pthread_mutex_unlock(&gPlugIn_StateMutex);
+	if(theBoxChanged)
+	{
+		AudioObjectPropertyAddress theBoxAddresses[2] = {
+			{ kAudioBoxPropertyAcquired, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+			{ kAudioBoxPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
+		};
+		gPlugIn_Host->PropertiesChanged(gPlugIn_Host, kObjectID_Box, 2, theBoxAddresses);
+		AudioObjectPropertyAddress thePlugInAddress = { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+		gPlugIn_Host->PropertiesChanged(gPlugIn_Host, kObjectID_PlugIn, 1, &thePlugInAddress);
+	}
+}
 #endif
 
 
@@ -776,33 +820,14 @@ static OSStatus	BlackHole_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
 	//	initialize the box acquired property from the settings
 	CFPropertyListRef theSettingsData = NULL;
 #if kBox_AppControlled
-	//	Channel Router: the box always starts released, and a watchdog releases it again
-	//	when the app that acquired it stops sending keep-alives.
-	gBox_Watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+	//	Channel Router: the box always starts released. A timer looks a few times a
+	//	second whether the device should be there; see Box_ApplyWanted.
+	gBox_Queue = dispatch_queue_create("ChannelRouter.box", DISPATCH_QUEUE_SERIAL);
+	gBox_Watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, gBox_Queue);
 	if(gBox_Watchdog != NULL)
 	{
-		dispatch_source_set_timer(gBox_Watchdog, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
-		dispatch_source_set_event_handler(gBox_Watchdog, ^()
-		{
-			Boolean theBoxExpired = false;
-			pthread_mutex_lock(&gPlugIn_StateMutex);
-			if(gBox_Acquired && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - gBox_LastKeepAlive) > ((UInt64)kBox_KeepAliveSeconds * NSEC_PER_SEC))
-			{
-				gBox_Acquired = false;
-				theBoxExpired = true;
-			}
-			pthread_mutex_unlock(&gPlugIn_StateMutex);
-			if(theBoxExpired)
-			{
-				AudioObjectPropertyAddress theBoxAddresses[2] = {
-					{ kAudioBoxPropertyAcquired, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
-					{ kAudioBoxPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain }
-				};
-				gPlugIn_Host->PropertiesChanged(gPlugIn_Host, kObjectID_Box, 2, theBoxAddresses);
-				AudioObjectPropertyAddress thePlugInAddress = { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
-				gPlugIn_Host->PropertiesChanged(gPlugIn_Host, kObjectID_PlugIn, 1, &thePlugInAddress);
-			}
-		});
+		dispatch_source_set_timer(gBox_Watchdog, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC / 4, NSEC_PER_SEC / 20);
+		dispatch_source_set_event_handler(gBox_Watchdog, ^() { Box_ApplyWanted(); });
 		dispatch_resume(gBox_Watchdog);
 	}
 #else
@@ -2181,21 +2206,30 @@ static OSStatus	BlackHole_SetBoxPropertyData(AudioServerPlugInDriverRef inDriver
 			//	When the box is acquired, it means the contents, namely the device, are available to the system
 			{
 				FailWithAction(inDataSize != sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_SetBoxPropertyData: wrong size for the data for kAudioBoxPropertyAcquired");
-				pthread_mutex_lock(&gPlugIn_StateMutex);
 #if kBox_AppControlled
-				//	Channel Router: every request to acquire the box counts as a keep-alive
-				if(*((UInt32*)inData) != 0)
+				//	Channel Router: the request only records what the app wants; every
+				//	request to acquire also counts as a keep-alive. The change itself and
+				//	its notifications happen on gBox_Queue, so nothing is reported from
+				//	here and the audio server is never called back while it waits for
+				//	this request.
+				pthread_mutex_lock(&gPlugIn_StateMutex);
+				gBox_Wanted = *((UInt32*)inData) != 0;
+				if(gBox_Wanted)
 				{
 					gBox_LastKeepAlive = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 				}
-#endif
+				pthread_mutex_unlock(&gPlugIn_StateMutex);
+				if(gBox_Queue != NULL)
+				{
+					dispatch_async(gBox_Queue, ^() { Box_ApplyWanted(); });
+				}
+#else
+				pthread_mutex_lock(&gPlugIn_StateMutex);
 				if(gBox_Acquired != (*((UInt32*)inData) != 0))
 				{
 					//	the new value is different from the old value, so save it
 					gBox_Acquired = *((UInt32*)inData) != 0;
-#if !kBox_AppControlled
 					gPlugIn_Host->WriteToStorage(gPlugIn_Host, CFSTR("box acquired"), gBox_Acquired ? kCFBooleanTrue : kCFBooleanFalse);
-#endif
 					
 					//	and it means that this property and the device list property have changed
 					*outNumberPropertiesChanged = 2;
@@ -2214,6 +2248,7 @@ static OSStatus	BlackHole_SetBoxPropertyData(AudioServerPlugInDriverRef inDriver
 																									});
 				}
 				pthread_mutex_unlock(&gPlugIn_StateMutex);
+#endif
 			}
 			break;
 			

@@ -21,6 +21,12 @@ marked with a `Channel Router:` comment:
 - **Keep-alive.** The app sets the box's acquired property to 1 once a second. If no
   such request arrives for `kBox_KeepAliveSeconds` (4), the driver releases the box by
   itself. That removes the device when the app quit without saying so, or crashed.
+- **Spaced-out changes.** The device appears or disappears at most once in
+  `kBox_MinChangeIntervalMs` (1500 ms), however often an app asks. A request only
+  records what the app wants; the change and its notifications happen later, on a
+  queue of the driver's own. Every change makes the audio server and every app that
+  listens rebuild their device lists, and changes in quick succession, right after the
+  audio server had started, once left it unresponsive until the Mac was restarted.
 - **No stored state.** BlackHole saves the acquired state so it survives a restart of
   the audio server. Here it is never saved: the state belongs to the running app.
   This also avoids a deadlock in the unmodified code, where the driver writes the

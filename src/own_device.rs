@@ -3,7 +3,8 @@
 //! The driver in `driver/` publishes the device only while an app holds it: the app
 //! sets the "acquired" property of the driver's box to 1 and repeats that every
 //! second. When the app lets go, or stops repeating because it quit or crashed, the
-//! driver takes the device away again.
+//! driver takes the device away again. The driver spaces these changes out, so the
+//! device can take a second or two to appear or to go.
 //!
 //! On other systems nothing here does anything.
 
@@ -21,9 +22,6 @@ pub struct Holder {
     stop: Option<std::sync::mpsc::Sender<()>>,
     #[cfg(target_os = "macos")]
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Another holder had the device first.
-    #[cfg(target_os = "macos")]
-    shared: bool,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -214,7 +212,7 @@ mod imp {
             while !device_present() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Some(Holder { stop: Some(stop), thread: Some(thread), shared })
+            Some(Holder { stop: Some(stop), thread: Some(thread) })
         }
     }
 
@@ -225,13 +223,8 @@ mod imp {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
             }
-            if self.shared {
-                return;
-            }
-            let deadline = Instant::now() + APPEAR_TIMEOUT;
-            while device_present() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            // The driver takes the device away a moment later, on its own schedule;
+            // nothing here waits for that.
         }
     }
 }
