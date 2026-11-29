@@ -662,6 +662,19 @@ pub fn raw_endpoint(_dev: &Device, _no_raw: bool) -> Option<(String, (usize, u32
     None
 }
 
+/// Records what a device reported about its stream. A device that could not keep up
+/// for a moment says so too; that is a dropout, counted in `dropouts`, and the stream
+/// goes on. Anything else means the device went away or was reconfigured, and the
+/// route has to be started again.
+fn note_stream_error(stats: &Stats, dropouts: &AtomicU64, side: &str, error: cpal::Error) {
+    if error.kind() == cpal::ErrorKind::Xrun {
+        dropouts.fetch_add(1, Ordering::Relaxed);
+    } else {
+        stats.stream_errors.fetch_add(1, Ordering::Relaxed);
+        eprintln!("{side} stream error: {error}");
+    }
+}
+
 fn start_raw_input(id: &str, mut feeder: Feeder) -> Result<Box<dyn Any>> {
     let err_stats = feeder.stats.clone();
     raw_blocks(
@@ -706,10 +719,7 @@ where
             let capture_ns = i64::try_from(info.timestamp().capture.as_nanos()).ok();
             feeder.feed(data, capture_ns)
         },
-        move |e| {
-            err_stats.stream_errors.fetch_add(1, Ordering::Relaxed);
-            eprintln!("input stream error: {e}");
-        },
+        move |e| note_stream_error(&err_stats, &err_stats.overruns, "input", e),
         None,
     )?;
     Ok(stream)
@@ -874,10 +884,7 @@ where
                 *out = T::from_sample_(v);
             }
         },
-        move |e| {
-            err_stats.stream_errors.fetch_add(1, Ordering::Relaxed);
-            eprintln!("output stream error: {e}");
-        },
+        move |e| note_stream_error(&err_stats, &err_stats.underruns, "output", e),
         None,
     )?;
     Ok(stream)
