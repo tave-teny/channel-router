@@ -58,8 +58,9 @@ is a draft.
    gh release edit v0.2.0 --draft=false
    ```
 
-If the test fails, delete the draft and the tag, fix the problem, and release the next
-version number. A version number that was tagged is not used again.
+If the test fails, delete the draft and the tag, fix the problem, and tag again. A
+draft was never public, so its version number can be used again. A version number
+that was published is not used again: fix it in the next one.
 
 ```sh
 gh release delete v0.2.0 --cleanup-tag --yes

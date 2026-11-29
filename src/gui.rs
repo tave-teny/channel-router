@@ -1435,9 +1435,79 @@ impl eframe::App for App {
     }
 }
 
+/// Whether this is the only running copy of the app.
+enum Instance {
+    /// It is. The lock, when there is one, has to be kept for as long as the app runs.
+    Only(Option<std::fs::File>),
+    /// Another copy is already running. It left a note saying where its program is.
+    Second(String),
+}
+
+/// Finds out whether another copy of the app is running, and claims the place if not.
+/// Two copies would both play into the same device, and the one that quits would take
+/// the "Channel Router" device away from the other.
+///
+/// The claim is a locked file next to the settings. The system releases it when the
+/// process ends, however it ends, so a crash never leaves the app locked out. If the
+/// file cannot be made or locked for some other reason, the app starts anyway.
+fn claim_instance() -> Instance {
+    let Some(path) = settings_path().map(|p| p.with_file_name("instance.lock")) else {
+        return Instance::Only(None);
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let Ok(mut file) = std::fs::File::options().create(true).truncate(false).read(true).write(true).open(&path) else {
+        return Instance::Only(None);
+    };
+    use std::io::{Read, Write};
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut running = String::new();
+            let _ = file.read_to_string(&mut running);
+            Instance::Second(running)
+        }
+        _ => {
+            // Note where this copy lives, so a later start can bring it to the front.
+            let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+            let _ = file.set_len(0).and_then(|()| file.write_all(exe.as_bytes()));
+            Instance::Only(Some(file))
+        }
+    }
+}
+
+/// Brings the window of the copy that is already running to the front. `program` is
+/// where that copy said its program is.
+fn show_running_instance(program: &str) {
+    #[cfg(windows)]
+    {
+        let _ = program;
+        tray::set_window_visible(true);
+    }
+    // On macOS, opening the app bundle a running copy came from brings that copy to
+    // the front. A copy that was started outside a bundle is left alone.
+    #[cfg(target_os = "macos")]
+    if let Some(end) = program.find(".app/") {
+        let _ = std::process::Command::new("/usr/bin/open").arg(&program[..end + 4]).status();
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = program;
+}
+
 fn main() -> eframe::Result {
     // At sign-in the app starts hidden; its notification-area icon opens the window.
     let minimized = cfg!(windows) && std::env::args().any(|a| a == MINIMIZED_FLAG);
+    // Only one copy runs. A second start shows the first one's window instead, unless
+    // it is the quiet start at sign-in.
+    let _lock = match claim_instance() {
+        Instance::Only(lock) => lock,
+        Instance::Second(program) => {
+            if !minimized {
+                show_running_instance(&program);
+            }
+            return Ok(());
+        }
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_inner_size([800.0, 392.0])
