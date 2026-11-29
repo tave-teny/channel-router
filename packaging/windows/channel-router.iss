@@ -60,9 +60,12 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
 
 [Registry]
-; The app adds this value itself when "Open at sign-in" is ticked. Nothing is written
-; at install time; uninstalling removes the value so no dead entry stays behind.
+; The app adds this value itself when "Open at sign-in" is ticked, so a fresh install
+; writes nothing. If the value is already there, from a copy run out of another folder
+; or an earlier install, it is pointed at this install, or signing in would keep
+; starting the old copy. Uninstalling removes the value so no dead entry stays behind.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "ChannelRouter"; Flags: uninsdeletevalue dontcreatekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ChannelRouter"; ValueData: """{app}\{#AppExe}"" --minimized"; Flags: uninsdeletevalue; Check: SignInEntryExists
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Open {#AppName}"; Flags: nowait postinstall skipifsilent
@@ -75,6 +78,11 @@ function VbCableInstalled: Boolean;
 begin
   // VB-CABLE registers this driver service.
   Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\VBAudioVACMME');
+end;
+
+function SignInEntryExists: Boolean;
+begin
+  Result := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ChannelRouter');
 end;
 
 // The app keeps running in the notification area, which would lock its files.

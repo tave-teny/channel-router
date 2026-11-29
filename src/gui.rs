@@ -451,38 +451,71 @@ mod tray {
 /// Starting the app when the user signs in to Windows.
 #[cfg(windows)]
 mod login {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
+    use std::path::Path;
 
-    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    const VALUE: &str = "ChannelRouter";
-    /// Keeps the registry tool from flashing a console window.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::System::Registry::{
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    };
 
-    fn reg(args: &[&str]) -> bool {
-        Command::new("reg")
-            .args(args)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+    const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    const VALUE: PCWSTR = w!("ChannelRouter");
+
+    /// The command Windows runs at sign-in for this app, if one is registered.
+    fn registered() -> Option<String> {
+        let mut text = vec![0u16; 2048];
+        let mut bytes = (text.len() * 2) as u32;
+        let found = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut bytes))
+        };
+        if found.is_err() {
+            return None;
+        }
+        let len = (bytes as usize / 2).min(text.len());
+        Some(String::from_utf16_lossy(&text[..len]).trim_end_matches('\0').to_string())
+    }
+
+    /// The command that starts this copy of the app hidden.
+    fn own_command() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        Some(format!("\"{}\" {}", exe.display(), super::MINIMIZED_FLAG))
+    }
+
+    /// The program a sign-in command starts: what is inside its first pair of quotes,
+    /// or its first word.
+    pub fn target_of(command: &str) -> &str {
+        match command.strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or(rest),
+            None => command.split_whitespace().next().unwrap_or(command),
+        }
     }
 
     pub fn is_enabled() -> bool {
-        reg(&["query", RUN_KEY, "/v", VALUE])
+        registered().is_some()
     }
 
     /// Adds or removes the sign-in entry. Returns whether it worked.
     pub fn set_enabled(enabled: bool) -> bool {
         if !enabled {
-            return reg(&["delete", RUN_KEY, "/v", VALUE, "/f"]);
+            return unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE) }.is_ok();
         }
-        let Ok(exe) = std::env::current_exe() else { return false };
-        let command = format!("\"{}\" {}", exe.display(), super::MINIMIZED_FLAG);
-        reg(&["add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &command, "/f"])
+        let Some(command) = own_command() else { return false };
+        let wide = HSTRING::from(command);
+        // The size counts the terminating zero, in bytes.
+        let bytes = ((wide.len() + 1) * 2) as u32;
+        unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE, REG_SZ.0, Some(wide.as_ptr().cast()), bytes) }.is_ok()
+    }
+
+    /// Points the sign-in entry at this copy of the app when the program it names is
+    /// gone: the app was moved, or a copy run from another folder was deleted. An
+    /// entry that still works is left alone, even if it names another copy.
+    pub fn repair() {
+        let Some(command) = registered() else { return };
+        if !Path::new(target_of(&command)).exists() {
+            set_enabled(true);
+        }
     }
 }
-
 /// The answer of a block size lookup: which output it was for and what it accepts.
 struct BlockRange {
     output: String,
@@ -599,7 +632,12 @@ impl App {
             #[cfg(windows)]
             tray: tray::create(ctx, quit.clone()),
             #[cfg(windows)]
-            open_at_login: login::is_enabled(),
+            open_at_login: {
+                // A sign-in entry left behind by a copy that no longer exists is
+                // taken over before it is read.
+                login::repair();
+                login::is_enabled()
+            },
             own_installed: own_device::installed(),
             block_range: None,
             block_range_of: String::new(),
@@ -1428,6 +1466,14 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::{windows_block_options, capture_side_name, default_sources, drifts, meter_fraction, toggle_wire};
+    #[cfg(windows)]
+    #[test]
+    fn reads_the_program_out_of_a_sign_in_command() {
+        use super::login::target_of;
+        assert_eq!(target_of(r#""C:\Program Files\Channel Router\channel-router.exe" --minimized"#), r"C:\Program Files\Channel Router\channel-router.exe");
+        assert_eq!(target_of(r"C:\Apps\channel-router.exe --minimized"), r"C:\Apps\channel-router.exe");
+        assert_eq!(target_of(""), "");
+    }
     #[test]
     fn windows_offers_only_block_sizes_the_output_accepts() {
         // VB-CABLE accepts 128 to 480 frames.
