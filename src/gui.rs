@@ -362,6 +362,28 @@ fn wire(from: Pos2, to: Pos2, stroke: Stroke) -> egui::Shape {
     egui::Shape::line(points, stroke)
 }
 
+/// Keeping to one running copy of the app. Two copies would both feed the same output,
+/// so the sound would arrive twice, and each would have its own notification-area icon.
+#[cfg(windows)]
+mod single_instance {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    /// True when this is the only copy. The first copy holds a named mutex for as long
+    /// as it runs; Windows releases it when the process ends, however it ends.
+    pub fn claim() -> bool {
+        unsafe {
+            // The handle is never closed on purpose: it has to live as long as the app.
+            match CreateMutexW(None, false, w!("Local\\ChannelRouter.SingleInstance")) {
+                Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+                // Without the mutex there is no telling; starting is the safer answer.
+                Err(_) => true,
+            }
+        }
+    }
+}
+
 /// The notification-area icon, its menu, and showing and hiding the window.
 #[cfg(windows)]
 mod tray {
@@ -1497,17 +1519,16 @@ fn show_running_instance(program: &str) {
 fn main() -> eframe::Result {
     // At sign-in the app starts hidden; its notification-area icon opens the window.
     let minimized = cfg!(windows) && std::env::args().any(|a| a == MINIMIZED_FLAG);
-    // Only one copy runs. A second start shows the first one's window instead, unless
-    // it is the quiet start at sign-in.
-    let _lock = match claim_instance() {
-        Instance::Only(lock) => lock,
-        Instance::Second(program) => {
-            if !minimized {
-                show_running_instance(&program);
-            }
-            return Ok(());
+    // Starting the app while it is already running opens the window of the running
+    // copy instead, which may be hidden in the notification area. A start at sign-in
+    // asked for no window, so it just ends.
+    #[cfg(windows)]
+    if !single_instance::claim() {
+        if !minimized {
+            tray::set_window_visible(true);
         }
-    };
+        return Ok(());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_inner_size([800.0, 392.0])
