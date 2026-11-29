@@ -74,12 +74,33 @@ Filename: "{app}\{#AppExe}"; Description: "Open {#AppName}"; Flags: nowait posti
 Type: dirifempty; Name: "{app}"
 
 [Code]
+// True when a VB-CABLE playback device is active right now.
+//
+// The driver's service entry is no sign of that: Windows keeps the driver package
+// and its service entry after VB-CABLE is uninstalled. What the app needs is the
+// device itself, so look for an active playback endpoint that belongs to VB-CABLE.
 function VbCableInstalled: Boolean;
+var
+  Names: TArrayOfString;
+  I: Integer;
+  Root, DeviceName: String;
+  State: Cardinal;
 begin
-  // VB-CABLE registers this driver service.
-  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\VBAudioVACMME');
+  Result := False;
+  Root := 'SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render';
+  if not RegGetSubkeyNames(HKLM64, Root, Names) then
+    Exit;
+  for I := 0 to GetArrayLength(Names) - 1 do
+    // DeviceState 1 is "active". The property is the name of the device's driver.
+    if RegQueryDWordValue(HKLM64, Root + '\' + Names[I], 'DeviceState', State) and (State = 1) and
+       RegQueryStringValue(HKLM64, Root + '\' + Names[I] + '\Properties',
+                           '{b3f8fa53-0004-438e-9003-51a46e139bfc},6', DeviceName) and
+       (Pos('VB-Audio Virtual Cable', DeviceName) > 0) then
+    begin
+      Result := True;
+      Exit;
+    end;
 end;
-
 function SignInEntryExists: Boolean;
 begin
   Result := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'ChannelRouter');
@@ -130,16 +151,21 @@ begin
 
   ZipPath := ExpandConstant('{tmp}\vbcable.zip');
   UnpackDir := ExpandConstant('{tmp}\vbcable');
-  Command := '-NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath ''' + ZipPath +
-             ''' -DestinationPath ''' + UnpackDir + ''' -Force"';
-  if (not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command, '', SW_HIDE,
-               ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+  SetupPath := UnpackDir + '\VBCABLE_Setup_x64.exe';
+  // The .NET class is called directly instead of Expand-Archive. When Setup is started
+  // from PowerShell 7, Windows PowerShell inherits its module path, loads the wrong
+  // Archive module, unpacks nothing and still reports success. For the same reason the
+  // test is whether the file is there, not the exit code.
+  Command := '-NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; ' +
+             '[System.IO.Compression.ZipFile]::ExtractToDirectory(''' + ZipPath + ''', ''' + UnpackDir + ''')"';
+  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Command, '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
+  if not FileExists(SetupPath) then
   begin
     OfferVbCablePage('The VB-CABLE download could not be unpacked.');
     Exit;
   end;
 
-  SetupPath := UnpackDir + '\VBCABLE_Setup_x64.exe';
   // "-i -h" installs the driver without showing VB-Audio's own window. Windows
   // still asks for administrator approval.
   if not ShellExec('runas', SetupPath, '-i -h', UnpackDir, SW_SHOW, ewWaitUntilTerminated, ResultCode) then
