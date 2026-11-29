@@ -404,46 +404,27 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
 }
 
-/// Keeping to one running copy of the app. Two copies would both feed the same output,
-/// so the sound would arrive twice, and each would have its own notification-area icon.
+/// What Windows adds when the app is started while it is already running: asking the
+/// user, and closing the running copy in an orderly way. Telling whether a copy is
+/// running is `claim_instance`, the same on every system.
 #[cfg(windows)]
 mod single_instance {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use eframe::egui;
     use windows::core::{w, HSTRING, PCWSTR};
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForSingleObject,
-        EVENT_MODIFY_STATE, INFINITE, PROCESS_TERMINATE,
+        CreateEventW, OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForSingleObject, EVENT_MODIFY_STATE,
+        INFINITE, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetWindowThreadProcessId, MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
     };
 
-    const MUTEX: PCWSTR = w!("Local\\ChannelRouter.SingleInstance");
     const QUIT_EVENT: PCWSTR = w!("Local\\ChannelRouter.Quit");
-
-    /// True when this is the only copy. The first copy holds a named mutex for as long
-    /// as it runs; Windows releases it when the process ends, however it ends.
-    pub fn claim() -> bool {
-        unsafe {
-            match CreateMutexW(None, false, MUTEX) {
-                // Kept open on purpose: it has to live as long as the app.
-                Ok(_) if GetLastError() != ERROR_ALREADY_EXISTS => true,
-                Ok(handle) => {
-                    // Another copy made it. Let go, or this handle would keep the name
-                    // alive after that copy has ended.
-                    let _ = CloseHandle(handle);
-                    false
-                }
-                // Without the mutex there is no telling; starting is the safer answer.
-                Err(_) => true,
-            }
-        }
-    }
 
     /// Asks whether to close the running copy and start again. False keeps it.
     pub fn ask_to_replace() -> bool {
@@ -472,42 +453,36 @@ mod single_instance {
         });
     }
 
-    /// Closes the running copy and takes its place. It is asked to quit first; a copy
-    /// that does not answer, such as an older version, is ended by force. True when
-    /// this copy is now the only one.
-    pub fn replace_running() -> bool {
+    /// Closes the running copy. It is asked to quit first, the way its own menu does;
+    /// a copy that has not gone after a few seconds, such as one that does not know
+    /// the request, is ended by force.
+    pub fn end_running() {
         unsafe {
-            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, QUIT_EVENT) {
-                let _ = SetEvent(event);
-                let _ = CloseHandle(event);
-                if claim_within(Duration::from_secs(4)) {
-                    return true;
-                }
-            }
+            // Found through its window, before it is asked to go.
+            let mut pid = 0;
             if let Ok(hwnd) = FindWindowW(None, &HSTRING::from(super::WINDOW_TITLE)) {
-                let mut pid = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid != 0 && pid != std::process::id() {
-                    if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                        let _ = TerminateProcess(process, 0);
-                        let _ = CloseHandle(process);
-                    }
+            }
+            let process = match pid {
+                0 => None,
+                pid if pid == std::process::id() => None,
+                pid => OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid).ok(),
+            };
+            let asked = match OpenEventW(EVENT_MODIFY_STATE, false, QUIT_EVENT) {
+                Ok(event) => {
+                    let _ = SetEvent(event);
+                    let _ = CloseHandle(event);
+                    true
                 }
+                Err(_) => false,
+            };
+            if let Some(process) = process {
+                let patience = if asked { Duration::from_secs(4) } else { Duration::ZERO };
+                if WaitForSingleObject(process, patience.as_millis() as u32).0 != 0 {
+                    let _ = TerminateProcess(process, 0);
+                }
+                let _ = CloseHandle(process);
             }
-        }
-        claim_within(Duration::from_secs(4))
-    }
-
-    fn claim_within(time: Duration) -> bool {
-        let until = Instant::now() + time;
-        loop {
-            if claim() {
-                return true;
-            }
-            if Instant::now() >= until {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -1809,28 +1784,56 @@ fn show_running_instance(program: &str) {
     let _ = program;
 }
 
+/// Decides what a start does when another copy is already running. `None` means this
+/// copy ends; otherwise it has taken the place of the other and holds the lock.
+#[cfg(windows)]
+fn second_start(program: &str, minimized: bool) -> Option<Option<std::fs::File>> {
+    let has = |flag: &str| std::env::args().any(|a| a == flag);
+    let quiet = has(EXIT_IF_RUNNING_FLAG) || minimized;
+    // The flags answer in advance; otherwise the user is asked.
+    let replace = has(REPLACE_FLAG) || (!quiet && single_instance::ask_to_replace());
+    if !replace {
+        if !quiet {
+            show_running_instance(program);
+        }
+        return None;
+    }
+    single_instance::end_running();
+    // The lock is free once the other copy is gone.
+    let until = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        if let Instance::Only(lock) = claim_instance() {
+            return Some(lock);
+        }
+        if std::time::Instant::now() >= until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(windows))]
+fn second_start(program: &str, minimized: bool) -> Option<Option<std::fs::File>> {
+    if !minimized {
+        show_running_instance(program);
+    }
+    None
+}
+
 fn main() -> eframe::Result {
     // At sign-in the app starts hidden; its notification-area icon opens the window.
     let minimized = cfg!(windows) && std::env::args().any(|a| a == MINIMIZED_FLAG);
-    // Only one copy runs. When the app is started while it is already running, the
-    // user chooses: close the running copy and start again, or keep it, in which case
-    // its window is shown; it may be hidden in the notification area. The flags answer
-    // in advance, and a start at sign-in never asks: it ends quietly.
-    #[cfg(windows)]
-    if !single_instance::claim() {
-        let has = |flag: &str| std::env::args().any(|a| a == flag);
-        let quiet = has(EXIT_IF_RUNNING_FLAG) || minimized;
-        let replace = has(REPLACE_FLAG) || (!quiet && single_instance::ask_to_replace());
-        if !replace {
-            if !quiet {
-                tray::set_window_visible(true);
-            }
-            return Ok(());
-        }
-        if !single_instance::replace_running() {
-            return Ok(());
-        }
-    }
+    // Only one copy runs. What a second start does: it ends, and shows the window of
+    // the running copy, which may be hidden. On Windows the user can also have it
+    // close the running copy and take its place; see `second_start`. The quiet start
+    // at sign-in never asks and never shows anything.
+    let _lock = match claim_instance() {
+        Instance::Only(lock) => lock,
+        Instance::Second(program) => match second_start(&program, minimized) {
+            Some(lock) => lock,
+            None => return Ok(()),
+        },
+    };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
         .with_inner_size([800.0, 392.0])
