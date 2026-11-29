@@ -120,7 +120,7 @@ Known limits:
 - Clock drift between the interface and the virtual cable is handled by dropping a
   few old frames when the buffer fills, which can cause a rare click in long sessions.
 - The Windows build is not code-signed, so SmartScreen warns on first run. The macOS
-  build is not notarized.
+  build is signed and notarized.
 
 ## Why Windows shows fewer channels
 
@@ -161,9 +161,13 @@ The binaries are `target/release/channel-router` (the app) and
 
 ## Code signing policy
 
-Release files are not code-signed yet, so Windows and macOS warn when you first run
-them. We plan to apply for free signing for open-source projects once the project has
-releases in use; this section will name the signing service when that is in place.
+**macOS.** From version 0.2.0 the app, its audio driver, the installer and the disk
+image are signed with the maintainer's Apple Developer ID and notarized by Apple, so
+macOS opens them without a warning.
+
+**Windows.** Release files are not code-signed yet, so Windows warns when you first
+run them. We plan to apply for free signing for open-source projects once the project
+has releases in use; this section will name the signing service when that is in place.
 
 - Release binaries are built from this repository by GitHub Actions, from the tagged
   commit. Nothing is added to them by hand.

@@ -134,9 +134,7 @@ restarts the audio service, so sound in every app pauses for a moment.
 
 This way you need a virtual cable of your own, see step 2.
 
-Neither file is notarized. If macOS refuses to open it, right-click it and choose
-**Open**, then confirm. On recent versions of macOS you may instead have to allow it
-under **System Settings → Privacy & Security**.
+Both files are signed and notarized, so macOS opens them without a warning.
 
 The first time it starts routing, macOS asks for permission to use the microphone.
 Allow it; an audio interface counts as a microphone.

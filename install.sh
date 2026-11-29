@@ -38,8 +38,7 @@ mv "$work/unpacked/$app" "$dest/"
 
 echo
 echo "Channel Router is installed in $dest"
-echo "Open it from Launchpad or Finder. It is not notarized: if macOS refuses to"
-echo "open it, right-click the app and choose Open."
+echo "Open it from Launchpad or Finder."
 echo
 if [ -d "/Library/Audio/Plug-Ins/HAL/ChannelRouter.driver" ]; then
     echo "Virtual device found: Channel Router"
