@@ -1528,10 +1528,8 @@ impl App {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // No button to look for devices again: the app does that by itself.
                 ui.hyperlink_to("Help", HELP_URL);
-                if ui.button("Refresh").on_hover_text("Look for devices again").clicked() {
-                    self.refresh_devices();
-                }
             });
         });
         // The reason for waiting, in words, when there is one.

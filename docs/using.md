@@ -112,7 +112,8 @@ warns you: their clocks differ, so the timing between them slowly drifts.
 
 **"A virtual audio cable is needed"**
 No virtual cable was found. Install VB-CABLE (Windows) or BlackHole 2ch (macOS) as the
-[setup guide](guide.md) describes, then press **Refresh**.
+[setup guide](guide.md) describes, then press **I installed it** in the notice. The
+app also looks for new devices by itself every few seconds.
 
 **"Could not start: sample rates differ"**
 Set the interface and the virtual cable to the same sample rate. The setup guide has
