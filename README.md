@@ -85,15 +85,17 @@ curl -fsSL https://raw.githubusercontent.com/tave-teny/channel-router/main/insta
 3. Check the wires. Each wire runs from an input of the interface to browser
    channel 1 or 2. To change one, click an input and then a browser channel. The
    level bars show which input carries what while you play.
-4. Press **Start**.
+4. Switch routing on with the switch at the top left.
 5. In the browser app, choose the virtual cable as the input device. For VB-CABLE
    this is called **CABLE Output**.
 
-The app remembers your choices. Changes to the wiring apply immediately while it is
-routing.
+The app remembers your choices, including whether routing was on: the next time you
+open it, routing switches itself on after a few seconds. It stays off if the output is
+not the one from last time, or if the output is a real one such as speakers; then you
+switch it on yourself. Changes to the wiring apply immediately while it is routing.
 
-On Windows, closing the window keeps the app routing from the notification area; quit
-from its icon there. If the audio device is unplugged, routing resumes by itself when it
+On Windows, closing the window keeps the app routing from the notification area; end
+it with **Quit Channel Router** in the window or on its icon there. If the audio device is unplugged, routing resumes by itself when it
 is back. **Open at sign-in** starts the app hidden when you sign in.
 
 ## Status

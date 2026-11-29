@@ -94,7 +94,7 @@ The interface and VB-CABLE must use the same sample rate.
    choose **CABLE Input**.
 5. Check the wires as described in
    [Finding the right channels](#finding-the-right-channels).
-6. Press **Start**.
+6. Switch routing on with the switch at the top left.
 
 ### 5. Use it in the browser
 
@@ -168,7 +168,7 @@ sample rate of your interface. If it reports that the sample rates differ, open
 3. **From:** choose your audio device.
 4. **To:** **Channel Router** is picked automatically, or **BlackHole 2ch** if you
    installed without the driver. A check mark shows that the choice is a good one.
-5. Check the wires and press **Start**.
+5. Check the wires, then switch routing on with the switch at the top left.
 
 ### 5. Use it in the browser
 
@@ -192,8 +192,8 @@ channel at a time, so connecting it to the other channel moves the wire.
 To remove a wire, right-click its input. You can also click the input and then press
 **Remove wire** or the Delete key.
 
-To see which input is which, press **Start** and watch the level bars next
-to the inputs:
+To see which input is which, switch routing on and watch the level bars next to the
+inputs:
 
 - Play your instrument. The bar that moves is the instrument input.
 - Play some audio on the computer through the interface. The bars that move are the
@@ -206,15 +206,33 @@ more inputs.
 ### Leaving it running
 
 On Windows, closing the window does not stop the app. It stays in the notification
-area, next to the clock, and keeps routing. Click its icon to open the window again.
-To stop it completely, right-click the icon and choose **Quit**.
+area, next to the clock, and keeps routing; a Windows notification says so the first
+time. Click its icon, or start Channel Router again, to open the window. To end the
+app, press **Quit Channel Router** at the bottom of the window, or right-click the
+icon and choose it there.
+
+There are three ways to "stop", and they do different things:
+
+- **Closing the window** hides it. Routing goes on.
+- **The switch at the top left** turns routing off and on. The app stays open.
+- **Quit Channel Router** ends the app, and routing with it.
+
+Only one copy of the app runs. If you start it while it is already running, it asks
+whether to close the running one and start again, or to keep it and show its window.
+Two options answer in advance: `--replace` closes the running copy and starts, and
+`--exit-if-running` ends quietly.
 
 If you unplug your audio device, the app shows **Waiting for the device** and starts
 routing again by itself when the device is back.
 
 Tick **Open at sign-in** to have the app start hidden in the notification area when
-you sign in to Windows and begin routing right away. Then you never have to open it
-before practicing.
+you sign in to Windows. If routing was on when you last used it, it begins right away.
+Then you never have to open the app before practicing.
+
+When you open the app yourself, it comes back the way you left it. If routing was on,
+it counts down a few seconds and switches on; switch it off during the count to
+cancel. It stays off, and says why, if the output is not the one from last time or is
+a real output such as speakers.
 
 On macOS, closing the window quits the app.
 

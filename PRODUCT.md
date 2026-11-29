@@ -72,7 +72,12 @@ Confirmed:
 - Up to two input devices, for interfaces that appear as several devices. Devices of
   one interface stay in step; separate hardware drifts and the app says so.
 - Per-input and per-output level meters, used to find which input carries what.
-- Settings are remembered. Optional start of routing when the app opens.
+- Settings are remembered, including whether routing was on. Opened again, the app
+  switches routing back on after a short visible countdown, unless the output is a
+  real one or is not the one from last time; then the user switches it on.
+- Routing is switched off and on with one switch. There are no Start and Stop buttons:
+  opening the app is what starts routing.
+- On Windows only one copy of the app runs.
 - On Windows the app stays in the notification area when its window is closed, comes
   back by itself after a device was unplugged, and can open hidden at sign-in. On
   macOS, closing the window quits; the same behavior there is undecided.

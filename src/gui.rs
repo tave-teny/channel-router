@@ -29,6 +29,13 @@ const RELEASES_URL: &str = "https://github.com/tave-teny/channel-router/releases
 const GUIDE_URL: &str = "https://github.com/tave-teny/channel-router/blob/main/docs/guide.md";
 /// Passed when the app is started at login: begin hidden in the notification area.
 const MINIMIZED_FLAG: &str = "--minimized";
+/// How long the app waits before it switches routing on by itself after opening, so
+/// the user sees it coming and can stop it.
+const RESUME_DELAY: Duration = Duration::from_secs(3);
+/// What to do when the app is already running, instead of asking. Windows only.
+/// `--replace` closes the running copy and starts; `--exit-if-running` ends quietly.
+const REPLACE_FLAG: &str = "--replace";
+const EXIT_IF_RUNNING_FLAG: &str = "--exit-if-running";
 
 /// The app's own dark theme. It does not follow the system theme.
 mod theme {
@@ -49,9 +56,8 @@ mod theme {
     pub const MUTED: Color32 = Color32::from_rgb(0x9c, 0xa3, 0xaf);
     /// Unused connection points.
     pub const IDLE: Color32 = Color32::from_rgb(0x5b, 0x61, 0x6d);
-    /// The one accent: levels, the running state and the main action.
+    /// The one accent: levels and the running state.
     pub const GREEN: Color32 = Color32::from_rgb(0x3e, 0xcf, 0x8e);
-    pub const ON_GREEN: Color32 = Color32::from_rgb(0x0c, 0x1f, 0x16);
     pub const RED: Color32 = Color32::from_rgb(0xff, 0x6b, 0x6b);
     pub const AMBER: Color32 = Color32::from_rgb(0xf2, 0xa9, 0x3b);
     pub const BLUE: Color32 = Color32::from_rgb(0x5a, 0xa9, 0xff);
@@ -125,7 +131,14 @@ struct Settings {
     /// Zero-based input channels for output Ch 1 and Ch 2.
     sources: [Vec<usize>; 2],
     sum: bool,
-    start_on_launch: bool,
+    /// Whether routing was on when the app was last used. It opens the same way.
+    /// Earlier versions kept "start when opened" here, which meant the same thing.
+    #[serde(default, alias = "start_on_launch")]
+    routing_on: bool,
+    /// The output routing was last switched on with. If the output is another one
+    /// when the app opens, routing waits for the user to look and switch it on.
+    #[serde(default)]
+    routed_output: String,
     /// True when the app chose the output by itself. It may then move on to a better
     /// one; an output the user picked stays.
     #[serde(default)]
@@ -150,9 +163,9 @@ impl Default for Settings {
             output: String::new(),
             sources: [vec![], vec![]],
             sum: false,
-            // Routing is what the app is for, so it starts by itself once the devices
-            // have been chosen.
-            start_on_launch: true,
+            // Off until the user has chosen the devices and switched it on once.
+            routing_on: false,
+            routed_output: String::new(),
             output_auto: false,
             own_device_off: false,
             block_frames: DEFAULT_BLOCK,
@@ -362,24 +375,137 @@ fn wire(from: Pos2, to: Pos2, stroke: Stroke) -> egui::Shape {
     egui::Shape::line(points, stroke)
 }
 
+/// An on/off switch, drawn by hand so it matches the theme. `track` is its color when
+/// on. It answers to the mouse, to Space and Enter when focused, and to screen readers.
+fn switch(ui: &mut egui::Ui, on: bool, enabled: bool, track: Color32) -> egui::Response {
+    let size = vec2(46.0, 26.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(vec2(size.x, 36.0), sense);
+    let rect = Rect::from_center_size(rect.center(), size);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, enabled, on, "Routing"));
+    let t = ui.ctx().animate_bool_with_time(response.id, on, 0.12);
+    let off = if response.hovered() && enabled { theme::SURFACE_HOVER } else { theme::SURFACE };
+    let fill = lerp_color(off, track, t);
+    let painter = ui.painter();
+    painter.rect_filled(rect, size.y / 2.0, fill);
+    if response.has_focus() {
+        painter.rect_stroke(rect.expand(2.0), size.y / 2.0 + 2.0, Stroke::new(1.5, theme::TEXT), egui::StrokeKind::Outside);
+    }
+    let knob_x = egui::lerp((rect.left() + 13.0)..=(rect.right() - 13.0), t);
+    let knob = if enabled { theme::TEXT } else { theme::MUTED };
+    painter.circle_filled(pos2(knob_x, rect.center().y), 9.0, knob);
+    response.on_hover_cursor(if enabled { egui::CursorIcon::PointingHand } else { egui::CursorIcon::Default })
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
 /// Keeping to one running copy of the app. Two copies would both feed the same output,
 /// so the sound would arrive twice, and each would have its own notification-area icon.
 #[cfg(windows)]
 mod single_instance {
-    use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use eframe::egui;
+    use windows::core::{w, HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, OpenProcess, SetEvent, TerminateProcess, WaitForSingleObject,
+        EVENT_MODIFY_STATE, INFINITE, PROCESS_TERMINATE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, MessageBoxW, IDYES, MB_ICONQUESTION, MB_SETFOREGROUND, MB_YESNO,
+    };
+
+    const MUTEX: PCWSTR = w!("Local\\ChannelRouter.SingleInstance");
+    const QUIT_EVENT: PCWSTR = w!("Local\\ChannelRouter.Quit");
 
     /// True when this is the only copy. The first copy holds a named mutex for as long
     /// as it runs; Windows releases it when the process ends, however it ends.
     pub fn claim() -> bool {
         unsafe {
-            // The handle is never closed on purpose: it has to live as long as the app.
-            match CreateMutexW(None, false, w!("Local\\ChannelRouter.SingleInstance")) {
-                Ok(_) => GetLastError() != ERROR_ALREADY_EXISTS,
+            match CreateMutexW(None, false, MUTEX) {
+                // Kept open on purpose: it has to live as long as the app.
+                Ok(_) if GetLastError() != ERROR_ALREADY_EXISTS => true,
+                Ok(handle) => {
+                    // Another copy made it. Let go, or this handle would keep the name
+                    // alive after that copy has ended.
+                    let _ = CloseHandle(handle);
+                    false
+                }
                 // Without the mutex there is no telling; starting is the safer answer.
                 Err(_) => true,
             }
+        }
+    }
+
+    /// Asks whether to close the running copy and start again. False keeps it.
+    pub fn ask_to_replace() -> bool {
+        let text = HSTRING::from(
+            "Channel Router is already running.\n\nClose it and start again?\n\n\
+             Yes: close the running one and start a new one\n\
+             No: keep it and show its window",
+        );
+        let answer = unsafe {
+            MessageBoxW(None, &text, &HSTRING::from(super::WINDOW_TITLE), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND)
+        };
+        answer == IDYES
+    }
+
+    /// Lets a later copy ask this one to quit, the same way its Quit menu does, so it
+    /// ends in an orderly way and takes its notification-area icon with it.
+    pub fn listen_for_quit(ctx: &egui::Context, quit: Arc<AtomicBool>) {
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, QUIT_EVENT) }) else { return };
+        let (ctx, event) = (ctx.clone(), event.0 as isize);
+        std::thread::spawn(move || {
+            unsafe { WaitForSingleObject(HANDLE(event as _), INFINITE) };
+            quit.store(true, Ordering::Relaxed);
+            // A hidden window does not redraw, so show it to let the app's loop see `quit`.
+            super::tray::set_window_visible(true);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Closes the running copy and takes its place. It is asked to quit first; a copy
+    /// that does not answer, such as an older version, is ended by force. True when
+    /// this copy is now the only one.
+    pub fn replace_running() -> bool {
+        unsafe {
+            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, QUIT_EVENT) {
+                let _ = SetEvent(event);
+                let _ = CloseHandle(event);
+                if claim_within(Duration::from_secs(4)) {
+                    return true;
+                }
+            }
+            if let Ok(hwnd) = FindWindowW(None, &HSTRING::from(super::WINDOW_TITLE)) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid != 0 && pid != std::process::id() {
+                    if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                        let _ = TerminateProcess(process, 0);
+                        let _ = CloseHandle(process);
+                    }
+                }
+            }
+        }
+        claim_within(Duration::from_secs(4))
+    }
+
+    fn claim_within(time: Duration) -> bool {
+        let until = Instant::now() + time;
+        loop {
+            if claim() {
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 }
@@ -408,6 +534,38 @@ mod tray {
         }
     }
 
+    /// Tells the user, in a Windows notification, that closing the window did not end
+    /// the app. Without it the window just vanishes while the sound goes on.
+    pub fn notify_still_running(tray: &TrayIcon) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_USER, NIM_MODIFY, NOTIFYICONDATAW};
+
+        fn put(text: &str, into: &mut [u16]) {
+            let last = into.len() - 1;
+            for (slot, unit) in into[..last].iter_mut().zip(text.encode_utf16()) {
+                *slot = unit;
+            }
+        }
+        let mut data = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: HWND(tray.window_handle() as _),
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_USER,
+            ..Default::default()
+        };
+        put("Channel Router is still running", &mut data.szInfoTitle);
+        put("Routing goes on in the background. To end it, open the app and choose Quit Channel Router.", &mut data.szInfo);
+        // The tray-icon crate numbers its icons from a counter it does not expose. The
+        // app has one icon, so its number is small: changing an icon that does not
+        // exist fails, and the first number that works is the one.
+        for id in 1..=8 {
+            data.uID = id;
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+                break;
+            }
+        }
+    }
+
     /// The app icon at the size the notification area shows.
     fn icon() -> Option<Icon> {
         let image = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-32.png")).ok()?;
@@ -418,7 +576,7 @@ mod tray {
     /// quits. `quit` is raised when the user chooses Quit.
     pub fn create(ctx: &egui::Context, quit: Arc<AtomicBool>) -> Option<TrayIcon> {
         let open = MenuItem::new("Open Channel Router", true, None);
-        let exit = MenuItem::new("Quit", true, None);
+        let exit = MenuItem::new("Quit Channel Router", true, None);
         let menu = Menu::new();
         menu.append(&open).ok()?;
         menu.append(&exit).ok()?;
@@ -598,6 +756,13 @@ struct App {
     fitted_height: f32,
     /// Frames left in which to hide the window, when started hidden at sign-in.
     hide_frames: u8,
+    /// Whether routing is on, as of this frame. The wires are drawn by it.
+    flowing: bool,
+    /// When routing will switch on by itself, while the app counts down to it.
+    resume_at: Option<std::time::Instant>,
+    /// Whether the user was already told that closing the window keeps the app running.
+    #[cfg(windows)]
+    close_notified: bool,
     #[cfg(windows)]
     tray: Option<tray_icon::TrayIcon>,
     #[cfg(windows)]
@@ -623,6 +788,8 @@ impl App {
         let settings = load_settings();
         let repaint = ctx.clone();
         let quit = Arc::new(AtomicBool::new(false));
+        #[cfg(windows)]
+        single_instance::listen_for_quit(ctx, quit.clone());
         let mut app = App {
             saved: settings.clone(),
             settings,
@@ -636,6 +803,10 @@ impl App {
             // The window toolkit shows a new window by itself right after its first
             // frame, so hiding has to be repeated over the first few frames.
             hide_frames: if start_hidden { 3 } else { 0 },
+            flowing: false,
+            resume_at: None,
+            #[cfg(windows)]
+            close_notified: false,
             #[cfg(windows)]
             tray: tray::create(ctx, quit.clone()),
             #[cfg(windows)]
@@ -656,9 +827,7 @@ impl App {
         };
         app.sync_own_device();
         app.refresh_devices();
-        if app.settings.start_on_launch && !app.settings.input.is_empty() && !app.settings.output.is_empty() {
-            app.start();
-        }
+        app.resume(start_hidden);
         app
     }
 
@@ -829,6 +998,9 @@ impl App {
             inputs.push(self.settings.input2.clone());
         }
         let block = self.chosen_block();
+        // Remembered, so the app opens the same way next time.
+        self.settings.routing_on = true;
+        self.settings.routed_output = self.settings.output.clone();
         self.service.start(RouteConfig {
             inputs,
             output: self.settings.output.clone(),
@@ -842,7 +1014,66 @@ impl App {
         });
     }
 
+    /// True when both ends of the route have been chosen.
+    fn configured(&self) -> bool {
+        !self.settings.input.is_empty() && !self.settings.output.is_empty()
+    }
+
+    /// True when routing to the chosen output makes no sound in the room: it is a
+    /// virtual cable or the app's own device, which only other apps listen to.
+    fn output_is_silent(&self) -> bool {
+        engine::is_virtual_cable(&self.settings.output) || own_device::is_own_device(&self.settings.output)
+    }
+
+    /// True when the output is not the one routing was last switched on with. The app
+    /// moves to another output by itself when the old one is gone, and the user may
+    /// have changed it while routing was off.
+    fn output_changed(&self) -> bool {
+        !self.settings.routed_output.is_empty() && self.settings.routed_output != self.settings.output
+    }
+
+    /// Opens the app the way it was left: routing if it was routing. Nothing is asked,
+    /// because the cases where switching on by itself could surprise are held back by
+    /// rule instead, and the switch then says why it is off:
+    ///
+    /// - the output is a real one, such as speakers. Sound would come out of it at
+    ///   once, and with a microphone as the input it would howl;
+    /// - the output is not the one from last time.
+    ///
+    /// Even then it does not switch on at the instant the window appears. It counts
+    /// down a few seconds first, in plain sight, and switching off during the count
+    /// cancels it. Sound that starts by surprise is unpleasant when something further
+    /// on plays it back, and this gives the user the moment to stop it. Opened hidden
+    /// at sign-in there is nobody to show a count to, so routing starts right away.
+    fn resume(&mut self, hidden: bool) {
+        if self.settings.routing_on && self.configured() && self.output_is_silent() && !self.output_changed() {
+            if hidden {
+                self.start();
+            } else {
+                self.resume_at = Some(std::time::Instant::now() + RESUME_DELAY);
+            }
+        }
+    }
+
+    /// Switches routing on when the count is over. Returns the seconds still to go.
+    fn count_down(&mut self, state: &State) -> Option<u64> {
+        let at = self.resume_at?;
+        let left = at.saturating_duration_since(std::time::Instant::now());
+        if state.wanted {
+            self.resume_at = None;
+            return None;
+        }
+        if left.is_zero() {
+            self.resume_at = None;
+            self.start();
+            return None;
+        }
+        self.ctx.request_repaint_after(Duration::from_millis(100));
+        Some(left.as_secs() + 1)
+    }
+
     fn stop(&mut self) {
+        self.settings.routing_on = false;
         self.service.stop();
         self.in_levels.iter_mut().for_each(|v| *v = 0.0);
         self.out_levels = [0.0; 2];
@@ -920,6 +1151,12 @@ impl App {
     /// device is chosen in a selector that heads its inputs; on the right, the output
     /// is chosen above its two channels. A wire shows each connection. Click an input,
     /// then an output channel, to toggle a wire.
+    /// The color of the wires into an output channel: full while sound is routed,
+    /// dimmed while it is not, so the path itself shows whether anything flows.
+    fn wire_color(&self, ch: usize) -> Color32 {
+        if self.flowing { WIRE_COLORS[ch] } else { WIRE_COLORS[ch].gamma_multiply(0.38) }
+    }
+
     fn patch(&mut self, ui: &mut egui::Ui) -> bool {
         let (first, second) = self.channel_groups();
         let channels = first + second;
@@ -1105,7 +1342,7 @@ impl App {
         for ch in 0..2 {
             for &c in &self.settings.sources[ch] {
                 if c < channels {
-                    ui.painter().add(wire(in_dot(c), out_dot(ch) - vec2(8.0, 0.0), Stroke::new(2.5, WIRE_COLORS[ch])));
+                    ui.painter().add(wire(in_dot(c), out_dot(ch) - vec2(8.0, 0.0), Stroke::new(2.5, self.wire_color(ch))));
                 }
             }
         }
@@ -1151,7 +1388,7 @@ impl App {
 
             let dot = in_dot(c);
             match target {
-                Some(ch) => ui.painter().circle_filled(dot, 6.0, WIRE_COLORS[ch]),
+                Some(ch) => ui.painter().circle_filled(dot, 6.0, self.wire_color(ch)),
                 None => ui.painter().circle_stroke(dot, 5.5, Stroke::new(1.5, theme::IDLE)),
             };
             if armed {
@@ -1197,7 +1434,7 @@ impl App {
             }
 
             // The wire ends in an arrowhead: sound flows into the output channel.
-            let color = if self.settings.sources[ch].is_empty() { theme::IDLE } else { WIRE_COLORS[ch] };
+            let color = if self.settings.sources[ch].is_empty() { theme::IDLE } else { self.wire_color(ch) };
             ui.painter().add(arrowhead(dot + vec2(4.0, 0.0), color));
             ui.painter().text(pos2(right, y), Align2::RIGHT_CENTER, OUTPUT_CHANNELS[ch], font.clone(), theme::TEXT);
             let meter = Rect::from_min_size(pos2(dot.x + 22.0, y - 3.0), vec2(METER_W, 6.0));
@@ -1244,25 +1481,38 @@ impl App {
         ui.label(egui::RichText::new(text).size(12.5).color(theme::MUTED));
     }
 
-    fn controls(&mut self, ui: &mut egui::Ui, state: &State) {
-        let ready = !self.settings.input.is_empty() && !self.settings.output.is_empty();
-        let mut own_device_wanted = None;
+    /// The top line: one switch for routing, and what state it is in. It leads the
+    /// window because it answers the first question, "is it working?", before the path
+    /// below shows how.
+    ///
+    /// Opening the app is what starts routing, so there is no step to launch it and no
+    /// pair of Start and Stop buttons. What is left is a state that can be switched
+    /// off and on again, in one place, and a switch is the control for that. It also
+    /// keeps its word apart from Quit, which ends the app.
+    fn transport(&mut self, ui: &mut egui::Ui, state: &State) {
+        let ready = self.configured();
+        // Counting down to switching on by itself: the switch already shows on, in
+        // amber, so switching it off is the way to cancel.
+        let counting = self.count_down(state);
         ui.horizontal(|ui| {
-            let size = vec2(124.0, 36.0);
-            if state.wanted {
-                if ui.add(egui::Button::new(egui::RichText::new("Stop").size(15.0)).min_size(size)).clicked() {
+            let track = match (&state.running, state.wanted || counting.is_some()) {
+                (Some(_), _) => theme::GREEN,
+                (None, true) => theme::AMBER,
+                (None, false) => theme::IDLE,
+            };
+            let on = state.wanted || counting.is_some();
+            let hover = if on { "Switch routing off. The app stays open." } else { "Switch routing on" };
+            if switch(ui, on, ready, track).on_hover_text(hover).clicked() {
+                self.resume_at = None;
+                if on {
                     self.stop();
-                }
-            } else {
-                let label = egui::RichText::new("Start").size(15.0).strong().color(theme::ON_GREEN);
-                let button = egui::Button::new(label).fill(theme::GREEN).stroke(Stroke::NONE).min_size(size);
-                if ui.add_enabled(ready, button).clicked() {
+                } else {
                     self.start();
                 }
             }
+            ui.add_space(4.0);
 
-            // State: a dot and a few words.
-            let (dot, text, color) = match (&state.running, state.wanted) {
+            let (text, color) = match (&state.running, state.wanted) {
                 (Some(r), _) => {
                     let s = &r.stats;
                     let dropouts = s.underruns.load(Ordering::Relaxed) + s.overruns.load(Ordering::Relaxed);
@@ -1270,15 +1520,26 @@ impl App {
                     // The app's own share of the delay, so it can be told apart from
                     // what the devices and the receiving app add.
                     let latency = s.latency_ms().map_or(String::new(), |ms| format!("  ·  {ms:.0} ms"));
-                    (theme::GREEN, format!("Routing{latency}{extra}"), theme::TEXT)
+                    (format!("Routing{latency}{extra}"), theme::TEXT)
                 }
                 // Wanted but not up: the service keeps trying, so say what it waits for.
-                (None, true) => (theme::AMBER, "Waiting for the device".to_string(), theme::AMBER),
-                (None, false) => (theme::IDLE, "Stopped".to_string(), theme::MUTED),
+                (None, true) => ("Waiting for the device".to_string(), theme::AMBER),
+                (None, false) if counting.is_some() => {
+                    (format!("Routing starts in {} s  ·  switch off to cancel", counting.unwrap_or(0)), theme::AMBER)
+                }
+                // Off is not a neutral state for the user: say why, or what it costs.
+                (None, false) if !ready => ("Choose your audio device to begin".to_string(), theme::MUTED),
+                (None, false) if !self.output_is_silent() => {
+                    ("Off  ·  this output plays out loud, so switch it on yourself".to_string(), theme::MUTED)
+                }
+                // Held back when the app opened; see `resume`.
+                (None, false) if self.settings.routing_on && self.output_changed() => {
+                    ("Off  ·  the output is not the one from last time. Check it, then switch on".to_string(), theme::MUTED)
+                }
+                (None, false) => ("Off  ·  the other app receives no sound".to_string(), theme::MUTED),
             };
-            let (dot_rect, _) = ui.allocate_exact_size(vec2(10.0, 36.0), Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 4.5, dot);
-            let status = ui.label(egui::RichText::new(text).color(color));
+            let status = ui.label(egui::RichText::new(text).size(15.0).color(color));
+
             if let (None, true, Some(reason)) = (&state.running, state.wanted, &state.error) {
                 status.on_hover_text(reason);
             } else if state.running.is_some() {
@@ -1297,23 +1558,22 @@ impl App {
             ui.label(egui::RichText::new(reason).size(12.5).color(theme::MUTED));
         }
 
-        // Settings, on a line of their own: apart from the action above and quieter.
+    }
+
+    /// Below the path: settings, and the line about the life of the app.
+    fn controls(&mut self, ui: &mut egui::Ui, state: &State) {
+        let mut own_device_wanted = None;
         let mut block_changed = false;
         let quiet = |text: &str| egui::RichText::new(text).color(theme::MUTED);
-        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
-            ui.checkbox(&mut self.settings.start_on_launch, quiet("Start when opened"));
             #[cfg(windows)]
             if ui
                 .checkbox(&mut self.open_at_login, quiet("Open at sign-in"))
                 .on_hover_text("Start hidden in the notification area when you sign in to Windows")
                 .changed()
             {
-                if login::set_enabled(self.open_at_login) {
-                    // Opening at sign-in is only useful if routing starts too.
-                    self.settings.start_on_launch |= self.open_at_login;
-                } else {
+                if !login::set_enabled(self.open_at_login) {
                     self.open_at_login = !self.open_at_login;
                 }
             }
@@ -1355,6 +1615,29 @@ impl App {
         if block_changed && state.wanted {
             self.start();
         }
+
+        // The life of the app, on the last line. Closing the window only hides it, so
+        // the line says so, and ending the app sits beside the sentence that explains
+        // why it needs a button of its own.
+        #[cfg(windows)]
+        if self.tray.is_some() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let note = if state.wanted {
+                    "Closing this window keeps routing going in the background."
+                } else {
+                    "Closing this window keeps the app in the background."
+                };
+                ui.label(egui::RichText::new(note).size(12.5).color(theme::MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(quiet("Quit Channel Router")).on_hover_text("Stops routing and ends the app").clicked() {
+                        self.quit.store(true, Ordering::Relaxed);
+                    }
+                });
+            });
+        }
         if let Some(on) = own_device_wanted {
             self.set_own_device(on, state);
         }
@@ -1387,6 +1670,11 @@ impl eframe::App for App {
         if ctx.input(|i| i.viewport().close_requested()) && self.tray.is_some() && !self.quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             tray::set_window_visible(false);
+            // Once each time the app runs is enough to learn where it went.
+            if let (Some(tray), false) = (&self.tray, self.close_notified) {
+                tray::notify_still_running(tray);
+                self.close_notified = true;
+            }
         }
         if self.quit.load(Ordering::Relaxed) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1420,6 +1708,9 @@ impl eframe::App for App {
         let panel = egui::Frame::new().fill(theme::GROUND).inner_margin(egui::Margin::symmetric(18, 16));
         egui::CentralPanel::default().frame(panel).show(ui, |ui| {
             let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                self.flowing = state.wanted;
+                self.transport(ui, &state);
+                ui.add_space(10.0);
                 if !self.has_virtual_cable() {
                     self.setup_notice(ui, &state);
                     ui.add_space(8.0);
@@ -1519,15 +1810,24 @@ fn show_running_instance(program: &str) {
 fn main() -> eframe::Result {
     // At sign-in the app starts hidden; its notification-area icon opens the window.
     let minimized = cfg!(windows) && std::env::args().any(|a| a == MINIMIZED_FLAG);
-    // Starting the app while it is already running opens the window of the running
-    // copy instead, which may be hidden in the notification area. A start at sign-in
-    // asked for no window, so it just ends.
+    // Only one copy runs. When the app is started while it is already running, the
+    // user chooses: close the running copy and start again, or keep it, in which case
+    // its window is shown; it may be hidden in the notification area. The flags answer
+    // in advance, and a start at sign-in never asks: it ends quietly.
     #[cfg(windows)]
     if !single_instance::claim() {
-        if !minimized {
-            tray::set_window_visible(true);
+        let has = |flag: &str| std::env::args().any(|a| a == flag);
+        let quiet = has(EXIT_IF_RUNNING_FLAG) || minimized;
+        let replace = has(REPLACE_FLAG) || (!quiet && single_instance::ask_to_replace());
+        if !replace {
+            if !quiet {
+                tray::set_window_visible(true);
+            }
+            return Ok(());
         }
-        return Ok(());
+        if !single_instance::replace_running() {
+            return Ok(());
+        }
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(WINDOW_TITLE)
