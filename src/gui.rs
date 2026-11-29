@@ -26,7 +26,9 @@ const WINDOW_TITLE: &str = "Channel Router";
 const VB_CABLE_URL: &str = "https://vb-audio.com/Cable/";
 const BLACKHOLE_URL: &str = "https://existential.audio/blackhole/";
 const RELEASES_URL: &str = "https://github.com/tave-teny/channel-router/releases/latest";
-const GUIDE_URL: &str = "https://github.com/tave-teny/channel-router/blob/main/docs/guide.md";
+/// What Help opens: how to use the app. Someone who can press Help has it installed, so
+/// this is not the setup guide.
+const HELP_URL: &str = "https://github.com/tave-teny/channel-router/blob/main/docs/using.md";
 /// Passed when the app is started at login: begin hidden in the notification area.
 const MINIMIZED_FLAG: &str = "--minimized";
 /// How long the app waits before it switches routing on by itself after opening, so
@@ -1547,7 +1549,7 @@ impl App {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.hyperlink_to("Help", GUIDE_URL);
+                ui.hyperlink_to("Help", HELP_URL);
                 if ui.button("Refresh").on_hover_text("Look for devices again").clicked() {
                     self.refresh_devices();
                 }

@@ -43,7 +43,8 @@ Channel Router is not affiliated with VB-Audio, Existential Audio or IK Multimed
 
 ## Install
 
-See the [setup guide](docs/guide.md) for step-by-step instructions with
+See the [setup guide](docs/guide.md) for step-by-step instructions. Once it is
+installed, [Using Channel Router](docs/using.md) explains the window and has the
 troubleshooting.
 
 **Windows:** download `channel-router-windows-x64-setup.exe` from the
@@ -95,8 +96,11 @@ not the one from last time, or if the output is a real one such as speakers; the
 switch it on yourself. Changes to the wiring apply immediately while it is routing.
 
 On Windows, closing the window keeps the app routing from the notification area; end
-it with **Quit Channel Router** in the window or on its icon there. If the audio device is unplugged, routing resumes by itself when it
-is back. **Open at sign-in** starts the app hidden when you sign in.
+it with **Quit Channel Router** in the window or on its icon there. If the audio
+device is unplugged, routing resumes by itself when it is back. **Open at sign-in**
+starts the app hidden when you sign in.
+
+[Using Channel Router](docs/using.md) has the details and the troubleshooting.
 
 ## Status
 
