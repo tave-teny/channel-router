@@ -2,7 +2,8 @@
 
 Channel Router lets browser apps use an audio interface that has more than two input
 channels. You pick which channels of the interface matter, and it sends them to a
-2-channel virtual device that the browser can open.
+virtual device that the browser can open. Several routes can run at once, and a
+multi-channel virtual device can be fed past channel 2.
 
 ![Channel Router routing an iRig HD X to VB-CABLE](docs/images/app.png)
 
@@ -141,7 +142,10 @@ channel-router-cli lag --input "CABLE Output" --output "iRig HD X"
 ```
 
 `run` takes `--input2` for a second input device; its channels are numbered after the
-first device's. `lag` plays noise and reports the delay between channels 1 and 2 of
+first device's. `--to OUT=IN` feeds a further output channel, for example `--to 3=4`
+sends input 4 to output channel 3; repeat it for more. The latency it prints is split
+into the time in the buffer and the time in the devices. To run several routes from
+the command line, start `run` once per route. `lag` plays noise and reports the delay between channels 1 and 2 of
 an input, to check that the two stay in step.
 
 `probe` plays a quiet test tone on the left and then the right output channel and

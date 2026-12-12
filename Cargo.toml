@@ -2,7 +2,7 @@
 name = "channel-router"
 version = "0.2.0"
 edition = "2024"
-description = "Routes chosen input channels of an audio interface to a 2-channel virtual device, so browsers can use them"
+description = "Routes chosen input channels of an audio interface to the channels of a virtual device, so browsers can use them"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/tave-teny/channel-router"
 readme = "README.md"

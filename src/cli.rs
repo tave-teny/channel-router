@@ -12,7 +12,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 
 #[derive(Parser)]
-#[command(version, about = "Routes chosen input channels to a 2-channel virtual device")]
+#[command(version, about = "Routes chosen input channels to the channels of a virtual device")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -75,6 +75,10 @@ enum Cmd {
         /// Input channels sent to output Ch2. Join several with `+`, e.g. `1+2`
         #[arg(long, default_value = "1+2")]
         ch2: String,
+        /// Input channels sent to a further output channel, as `OUT=IN`, e.g. `3=4`
+        /// or `4=1+2`. Repeat for more channels
+        #[arg(long = "to", value_name = "OUT=IN")]
+        more: Vec<String>,
         /// Add joined channels instead of averaging them (may clip)
         #[arg(long)]
         sum: bool,
@@ -101,9 +105,13 @@ fn main() -> Result<()> {
         Cmd::Probe { input, output, level_db, no_raw } => probe(&input, &output, level_db, no_raw),
         Cmd::Lag { input, output, level_db } => lag(&input, &output, level_db),
         Cmd::Device { seconds, check } => device(seconds, check),
-        Cmd::Run { input, input2, output, ch1, ch2, sum, buffer_ms, block_frames, no_raw, seconds } => {
+        Cmd::Run { input, input2, output, ch1, ch2, more, sum, buffer_ms, block_frames, no_raw, seconds } => {
             let inputs: Vec<String> = std::iter::once(input).chain(input2).collect();
-            run(inputs, output, &ch1, &ch2, sum, buffer_ms, block_frames, no_raw, seconds)
+            let mut specs = vec![(0, ch1), (1, ch2)];
+            for m in &more {
+                specs.push(parse_output_spec(m)?);
+            }
+            run(inputs, output, specs, sum, buffer_ms, block_frames, no_raw, seconds)
         }
     }
 }
@@ -151,11 +159,22 @@ fn device(seconds: Option<u64>, check: bool) -> Result<()> {
     Ok(())
 }
 
+/// Reads `OUT=IN`, such as `3=4`, into the zero-based output channel and the input
+/// channel spec.
+fn parse_output_spec(spec: &str) -> Result<(usize, String)> {
+    let (out, inputs) = spec.split_once('=').with_context(|| format!("cannot read \"{spec}\"; use e.g. 3=4"))?;
+    let out: usize = out.trim().parse().with_context(|| format!("cannot read the output channel in \"{spec}\""))?;
+    if out == 0 {
+        bail!("output channels start at 1");
+    }
+    Ok((out - 1, inputs.trim().to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run(
     inputs: Vec<String>,
     output: String,
-    ch1: &str,
-    ch2: &str,
+    specs: Vec<(usize, String)>,
     sum: bool,
     buffer_ms: f32,
     block_frames: Option<u32>,
@@ -168,7 +187,13 @@ fn run(
     for input in &inputs {
         in_channels += engine::input_format(input, no_raw)?.0;
     }
-    let sources = [engine::parse_channels(ch1, in_channels)?, engine::parse_channels(ch2, in_channels)?];
+    let mut sources: Vec<Vec<usize>> = Vec::new();
+    for (out, spec) in &specs {
+        if sources.len() <= *out {
+            sources.resize(out + 1, Vec::new());
+        }
+        sources[*out] = engine::parse_channels(spec, in_channels)?;
+    }
     let router = engine::start(&RouteConfig { inputs, output, sources: sources.clone(), sum, buffer_ms, block_frames, no_raw })?;
 
     let info = &router.info;
@@ -180,18 +205,25 @@ fn run(
         first += input.channels;
     }
     println!("Output:  {} ({} ch)", info.output_name, info.out_channels);
-    println!("Mapping: {} -> output Ch1,  {} -> output Ch2", show(&sources[0]), show(&sources[1]));
+    let mapping: Vec<String> =
+        sources.iter().enumerate().filter(|(_, s)| !s.is_empty()).map(|(ch, s)| format!("{} -> output Ch{}", show(s), ch + 1)).collect();
+    println!("Mapping: {}", mapping.join(",  "));
     println!("Routing. Press Ctrl+C to stop.");
 
     let started = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(2));
         let s = &router.stats;
+        let levels: Vec<String> =
+            (0..s.out_channels()).map(|ch| format!("Ch{} {:>6.1} dB", ch + 1, engine::to_db(s.take_out_peak(ch)))).collect();
+        let latency = match s.latency() {
+            Some(l) if l.measured => format!("{:>5.1} ms (buffer {:.1}, devices {:.1})", l.total_ms, l.buffer_ms, l.devices_ms()),
+            Some(l) => format!("{:>5.1} ms (buffer only; no shared clock)", l.total_ms),
+            None => "    -".to_string(),
+        };
         println!(
-            "  level Ch1 {:>6.1} dB  Ch2 {:>6.1} dB   latency {:>5.1} ms (block {}, buffered {})   underruns {}  overruns {}  errors {}",
-            engine::to_db(s.take_out_peak(0)),
-            engine::to_db(s.take_out_peak(1)),
-            s.latency_ms().unwrap_or(0.0),
+            "  level {}   latency {latency} (block {}, buffered {})   underruns {}  overruns {}  errors {}",
+            levels.join("  "),
             s.block.load(Ordering::Relaxed),
             s.buffered.load(Ordering::Relaxed),
             s.underruns.load(Ordering::Relaxed),
@@ -412,4 +444,16 @@ fn lag(input: &str, output: &str, level_db: f32) -> Result<()> {
         println!("The match is weak: the two channels may not carry the same sound.");
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::parse_output_spec;
+
+    #[test]
+    fn reads_further_output_channels() {
+        assert_eq!(parse_output_spec("3=4").unwrap(), (2, "4".to_string()));
+        assert_eq!(parse_output_spec(" 4 = 1+2 ").unwrap(), (3, "1+2".to_string()));
+        assert!(parse_output_spec("0=1").is_err());
+        assert!(parse_output_spec("3").is_err());
+    }
 }

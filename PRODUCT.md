@@ -35,9 +35,11 @@ users of free practice tools cannot be expected to buy.
 
 ## Positioning
 
-A single-purpose tool: it does one remapping, from an interface's inputs to two browser
-channels, and shows that path plainly. It is not a mixer, a patch bay for many devices
-or a virtual audio driver. It is used with YouTube Count-In and the web metronome, but
+A focused tool: it remaps an interface's inputs onto the channels of a virtual cable,
+and shows that path plainly. Most people need one route to two browser channels, and
+the window looks that way until more are added: several routes can run side by side,
+and a multi-channel virtual device can be fed past Ch 2. It is not a mixer and has no
+levels, effects or per-wire gain. It is used with YouTube Count-In and the web metronome, but
 it is an independent tool with its own name and identity, and it works with any browser
 app.
 
@@ -66,9 +68,16 @@ RAW mode and skipping the voice processing Windows applies to microphones.
 
 Confirmed:
 
-- Output is fixed at two channels: channel 1 for the instrument, channel 2 for computer
-  audio. Each can be fed by one or more inputs; several inputs on one channel are
-  averaged.
+- Several routes, each with its own input devices, output, wiring, switch and block
+  size, run at the same time. With more than one, tabs list them with their state and
+  delay, and the window shows one route at a time. Two routes may share an input; two
+  routes that send to the same output are mixed there, and the app says so.
+- A route feeds as many output channels as its output device has (shown up to 16).
+  Usually that is two: channel 1 for the instrument, channel 2 for computer audio.
+  Each can be fed by one or more inputs; several inputs on one channel are averaged.
+- Each running route shows its delay, split into the time spent in the app's buffer
+  and the time spent in the devices, with the range over the last few seconds. Where
+  the devices share no clock, only the buffer can be counted, and the app says so.
 - Up to two input devices, for interfaces that appear as several devices. Devices of
   one interface stay in step; separate hardware drifts and the app says so.
 - Per-input and per-output level meters, used to find which input carries what.
@@ -124,8 +133,8 @@ Undecided:
    leave the user one button to press.
 3. Say the next step. Every state tells the user what to do next, including what to
    select in the browser, which happens outside this app.
-4. Stay small. Two output channels, one job. Features that turn it into a mixer are
-   declined.
+4. Stay small. One job, remapping channels; extra routes and channels are there when
+   needed and out of sight when not. Features that turn it into a mixer are declined.
 5. Be honest about what is not ours. The virtual cable is someone else's work; credit
    it, link to it, and do not hide that it is required.
 

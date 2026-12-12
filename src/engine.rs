@@ -1,7 +1,8 @@
 //! The routing engine shared by the command-line tool and the GUI.
 //!
 //! It opens one or two input devices and one output device, takes the chosen input
-//! channels and writes them to channels 1 and 2 of the output.
+//! channels and writes them to the chosen channels of the output. Several routes can
+//! run side by side; each is a `Router` of its own.
 //!
 //! With two input devices, each one fills its own buffer and the output adds them
 //! up. The two streams start at different moments, so before playing, the output
@@ -161,30 +162,67 @@ pub fn to_db(v: f32) -> f32 {
 /// Counters and meters shared with the audio callbacks, which only touch atomics.
 pub struct Stats {
     in_peak: Vec<AtomicU32>,
-    out_peak: [AtomicU32; 2],
+    out_peak: Vec<AtomicU32>,
     pub underruns: AtomicU64,
     pub overruns: AtomicU64,
     pub stream_errors: AtomicU64,
     /// Smoothed time a sound takes through the route, in microseconds. 0 until known.
     latency_us: AtomicU32,
+    /// Smoothed share of `latency_us` spent waiting in the route's own buffer.
+    buffer_us: AtomicU32,
+    /// True while `latency_us` comes from the devices' timestamps rather than from
+    /// the buffer alone.
+    measured: AtomicBool,
+    /// Least and most unsmoothed latency since `take_latency_span` last looked.
+    span_lo_us: AtomicU32,
+    span_hi_us: AtomicU32,
     /// The block size, in frames, the streams have settled on: the largest any of
     /// them handles once running. Devices hand over sound in blocks, and the buffer
     /// between them has to hold a few of those.
     pub block: AtomicUsize,
+    /// The block sizes, in frames, of the largest input and of the output.
+    pub in_block: AtomicUsize,
+    pub out_block: AtomicUsize,
     /// Frames waiting in the buffer when the output last looked.
     pub buffered: AtomicUsize,
 }
 
+/// How long sound takes through a route, and where the time goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Latency {
+    /// From capture by the input device to playback by the output device, in ms.
+    pub total_ms: f32,
+    /// The part of it spent in the route's own buffer, in ms.
+    pub buffer_ms: f32,
+    /// False when the devices share no clock to compare; `total_ms` then counts the
+    /// buffer only.
+    pub measured: bool,
+}
+
+impl Latency {
+    /// The part spent in the devices: blocks still being captured and blocks queued
+    /// for playback.
+    pub fn devices_ms(&self) -> f32 {
+        (self.total_ms - self.buffer_ms).max(0.0)
+    }
+}
+
 impl Stats {
-    fn new(in_channels: usize) -> Self {
+    fn new(in_channels: usize, out_lanes: usize) -> Self {
         Stats {
             in_peak: (0..in_channels).map(|_| AtomicU32::new(0)).collect(),
-            out_peak: [AtomicU32::new(0), AtomicU32::new(0)],
+            out_peak: (0..out_lanes).map(|_| AtomicU32::new(0)).collect(),
             underruns: AtomicU64::new(0),
             overruns: AtomicU64::new(0),
             stream_errors: AtomicU64::new(0),
             latency_us: AtomicU32::new(0),
+            buffer_us: AtomicU32::new(0),
+            measured: AtomicBool::new(false),
+            span_lo_us: AtomicU32::new(u32::MAX),
+            span_hi_us: AtomicU32::new(0),
             block: AtomicUsize::new(0),
+            in_block: AtomicUsize::new(0),
+            out_block: AtomicUsize::new(0),
             buffered: AtomicUsize::new(0),
         }
     }
@@ -202,9 +240,14 @@ impl Stats {
         self.in_peak.get(ch).map_or(0.0, |s| f32::from_bits(s.swap(0, Ordering::Relaxed)))
     }
 
-    /// Peak of an output channel (0 or 1) since the last call, as linear amplitude.
+    /// Peak of an output channel since the last call, as linear amplitude. Channels
+    /// the route does not feed read 0.
     pub fn take_out_peak(&self, ch: usize) -> f32 {
-        f32::from_bits(self.out_peak[ch].swap(0, Ordering::Relaxed))
+        self.out_peak.get(ch).map_or(0.0, |s| f32::from_bits(s.swap(0, Ordering::Relaxed)))
+    }
+
+    pub fn out_channels(&self) -> usize {
+        self.out_peak.len()
     }
 
     /// How long a sound takes from being captured by the input device to being handed
@@ -216,12 +259,38 @@ impl Stats {
         }
     }
 
-    fn note_latency(&self, ns: i64) {
-        let us = (ns / 1000).clamp(1, u32::MAX as i64) as u32;
-        let old = self.latency_us.load(Ordering::Relaxed);
-        // Follow slowly, so the number is steady enough to read.
+    /// The latency and its parts. `None` until the route has played something.
+    pub fn latency(&self) -> Option<Latency> {
+        let total_ms = self.latency_ms()?;
+        let buffer_ms = (self.buffer_us.load(Ordering::Relaxed) as f32 / 1000.0).min(total_ms);
+        Some(Latency { total_ms, buffer_ms, measured: self.measured.load(Ordering::Relaxed) })
+    }
+
+    /// The least and the most latency, in ms, since the last call, before smoothing.
+    /// `None` when nothing played in between.
+    pub fn take_latency_span(&self) -> Option<(f32, f32)> {
+        let lo = self.span_lo_us.swap(u32::MAX, Ordering::Relaxed);
+        let hi = self.span_hi_us.swap(0, Ordering::Relaxed);
+        (hi > 0 && lo <= hi).then(|| (lo as f32 / 1000.0, hi as f32 / 1000.0))
+    }
+
+    fn note_latency(&self, total_ns: i64, buffer_ns: i64, measured: bool) {
+        let to_us = |ns: i64| (ns / 1000).clamp(1, u32::MAX as i64) as u32;
+        let us = to_us(total_ns);
+        self.span_lo_us.fetch_min(us, Ordering::Relaxed);
+        self.span_hi_us.fetch_max(us, Ordering::Relaxed);
+        if self.measured.swap(measured, Ordering::Relaxed) != measured {
+            self.latency_us.store(0, Ordering::Relaxed);
+        }
+        Self::follow(&self.latency_us, us);
+        Self::follow(&self.buffer_us, to_us(buffer_ns));
+    }
+
+    /// Moves a smoothed value slowly toward `us`, so the number is steady enough to read.
+    fn follow(slot: &AtomicU32, us: u32) {
+        let old = slot.load(Ordering::Relaxed);
         let next = if old == 0 { us } else { (old as i64 + (us as i64 - old as i64) / 16) as u32 };
-        self.latency_us.store(next.max(1), Ordering::Relaxed);
+        slot.store(next.max(1), Ordering::Relaxed);
     }
 
     pub fn in_channels(&self) -> usize {
@@ -236,10 +305,10 @@ pub struct RouteConfig {
     pub inputs: Vec<String>,
     /// Output device (the virtual cable): index, exact name or part of the name.
     pub output: String,
-    /// Zero-based input channels mixed into output Ch1 and Ch2, numbered across all
-    /// input devices in order. Either list may be empty, which leaves that output
-    /// channel silent.
-    pub sources: [Vec<usize>; 2],
+    /// Zero-based input channels mixed into each output channel, from Ch1 on,
+    /// numbered across all input devices in order. A list may be empty, which leaves
+    /// that output channel silent, and so are output channels past the last list.
+    pub sources: Vec<Vec<usize>>,
     /// Add joined channels instead of averaging them.
     pub sum: bool,
     /// Least length of the buffer kept between input and output, in ms. The buffer
@@ -296,9 +365,15 @@ struct DeviceMix {
     channels: usize,
     /// Index of this device's first channel in the route-wide numbering.
     offset: usize,
-    /// Local channels feeding output Ch1 and Ch2.
-    src: [Vec<usize>; 2],
-    gain: [f32; 2],
+    /// Local channels feeding each output channel the route writes.
+    src: Vec<Vec<usize>>,
+    gain: Vec<f32>,
+}
+
+impl DeviceMix {
+    fn lanes(&self) -> usize {
+        self.src.len()
+    }
 }
 
 /// Shared between one input stream and the output, to line the streams up in time.
@@ -389,23 +464,21 @@ impl Feeder {
         }
         let block = self.gauge.note(data.len() / self.mix.channels);
         self.sync.block.store(block, Ordering::Relaxed);
+        let lanes = self.mix.lanes();
         let mut overflowed = false;
         for frame in data.chunks_exact(self.mix.channels) {
             for (c, &s) in frame.iter().enumerate() {
                 Stats::note(&self.stats.in_peak[self.mix.offset + c], f32::from_sample_(s));
             }
-            // Push only when a whole frame (two samples) fits, so left and right never
-            // get out of step.
-            if self.producer.slots() < 2 {
+            // Push only when a whole frame fits, so the output channels never get out
+            // of step.
+            if self.producer.slots() < lanes {
                 overflowed = true;
                 continue;
             }
-            for ch in 0..2 {
-                let mut v = 0.0f32;
-                for &c in &self.mix.src[ch] {
-                    v += f32::from_sample_(frame[c]);
-                }
-                let _ = self.producer.push(v * self.mix.gain[ch]);
+            for (src, gain) in self.mix.src.iter().zip(&self.mix.gain) {
+                let v: f32 = src.iter().map(|&c| f32::from_sample_(frame[c])).sum();
+                let _ = self.producer.push(v * gain);
             }
             self.pushed += 1;
         }
@@ -423,21 +496,30 @@ impl Feeder {
 struct Drain {
     consumer: rtrb::Consumer<f32>,
     sync: Arc<Sync>,
+    lanes: usize,
     /// Frames read so far.
     popped: u64,
 }
 
 impl Drain {
     fn frames(&self) -> usize {
-        self.consumer.slots() / 2
+        self.consumer.slots() / self.lanes
     }
 
     fn skip(&mut self, frames: usize) {
         for _ in 0..frames.min(self.frames()) {
-            let _ = self.consumer.pop();
-            let _ = self.consumer.pop();
+            for _ in 0..self.lanes {
+                let _ = self.consumer.pop();
+            }
             self.popped += 1;
         }
+    }
+
+    fn pop_into(&mut self, mix: &mut [f32]) {
+        for m in mix.iter_mut() {
+            *m += self.consumer.pop().unwrap_or(0.0);
+        }
+        self.popped += 1;
     }
 
     /// Capture time of the oldest frame still in the buffer.
@@ -516,18 +598,27 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
             bail!("there is no channel {}; the input has {in_channels} channel(s)", c + 1);
         }
     }
+    if let Some(ch) = cfg.sources.iter().skip(out_channels).position(|s| !s.is_empty()) {
+        bail!(
+            "{} has {out_channels} channel(s), so nothing can be sent to its Ch {}",
+            device_name(&out_dev),
+            out_channels + ch + 1
+        );
+    }
+    let lanes = cfg.sources.len().min(out_channels).max(1);
+    let sources: Vec<Vec<usize>> = (0..lanes).map(|ch| cfg.sources.get(ch).cloned().unwrap_or_default()).collect();
     // The gain depends on how many inputs feed an output channel in total, across
     // devices, so that joined channels are averaged.
-    let gain = cfg.sources.clone().map(|s| if cfg.sum || s.is_empty() { 1.0 } else { 1.0 / s.len() as f32 });
+    let gain: Vec<f32> = sources.iter().map(|s| if cfg.sum || s.is_empty() { 1.0 } else { 1.0 / s.len() as f32 }).collect();
 
-    // Each buffer holds interleaved 2-channel f32. It is large enough for devices
-    // that hand over sound in big blocks; how much of it is kept filled is decided
-    // while running, see `target_fill`.
+    // Each buffer holds interleaved f32, one sample per output channel the route
+    // writes. It is large enough for devices that hand over sound in big blocks; how
+    // much of it is kept filled is decided while running, see `target_fill`.
     let target_frames = ((cfg.buffer_ms / 1000.0) * rate as f32).max(64.0) as usize;
     let capacity_frames = (target_frames * 4).max(32_768);
     let pace = Arc::new(Pace::default());
     let frame_ns = 1e9 / rate as f64;
-    let stats = Arc::new(Stats::new(in_channels));
+    let stats = Arc::new(Stats::new(in_channels, lanes));
 
     macro_rules! by_format {
         ($fmt:expr, $f:ident, $($arg:expr),*) => {
@@ -550,13 +641,13 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
     let mut infos = Vec::new();
     let mut offset = 0;
     for o in opened {
-        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity_frames * 2);
+        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(capacity_frames * lanes);
         let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(i64::MIN), resync: AtomicBool::new(false), block: AtomicUsize::new(0) });
         let local = |list: &Vec<usize>| -> Vec<usize> {
             list.iter().filter(|&&c| c >= offset && c < offset + o.channels).map(|&c| c - offset).collect()
         };
         let feeder = Feeder {
-            mix: DeviceMix { channels: o.channels, offset, src: [local(&cfg.sources[0]), local(&cfg.sources[1])], gain },
+            mix: DeviceMix { channels: o.channels, offset, src: sources.iter().map(local).collect(), gain: gain.clone() },
             producer,
             sync: sync.clone(),
             stats: stats.clone(),
@@ -565,7 +656,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
             frame_ns,
             gauge: BlockGauge::default(),
         };
-        drains.push(Drain { consumer, sync, popped: 0 });
+        drains.push(Drain { consumer, sync, lanes, popped: 0 });
         infos.push(InputInfo { name: device_name(&o.dev), channels: o.channels, raw: o.raw_id.is_some() });
 
         // There are two kinds of input stream, so keep whichever one in a box that
@@ -592,6 +683,7 @@ pub fn start(cfg: &RouteConfig) -> Result<Router> {
         stats: stats.clone(),
         priming: true,
         gauge: BlockGauge::default(),
+        mix: vec![0.0; lanes],
     };
     // On Windows the output is opened directly when the device allows it, because
     // only that way can its block size be chosen. Otherwise the audio library opens
@@ -739,6 +831,7 @@ struct Player {
     /// one runs dry.
     priming: bool,
     gauge: BlockGauge,
+    mix: Vec<f32>,
 }
 
 impl Player {
@@ -751,6 +844,8 @@ impl Player {
         let out_block = self.gauge.note(data.len() / self.out_channels);
         let in_block = self.drains.iter().map(|d| d.sync.block.load(Ordering::Relaxed)).max().unwrap_or(0);
         stats.block.store(out_block.max(in_block), Ordering::Relaxed);
+        stats.in_block.store(in_block, Ordering::Relaxed);
+        stats.out_block.store(out_block, Ordering::Relaxed);
         let target_frames = target_fill(self.asked_frames, in_block, out_block, self.capacity_frames);
         // An input that dropped frames has lost its place in time: empty the
         // buffers and line them up again.
@@ -790,30 +885,24 @@ impl Player {
             let measured = playback_ns.zip(captured).map(|(p, c)| p - c).filter(|ns| (1..2_000_000_000).contains(ns));
             stats.buffered.store(least, Ordering::Relaxed);
             let buffered = (least as f64 * frame_ns) as i64;
-            stats.note_latency(measured.unwrap_or(buffered));
+            stats.note_latency(measured.unwrap_or(buffered), buffered, measured.is_some());
         }
         for frame in data.chunks_exact_mut(self.out_channels) {
-            let (mut l, mut r) = (0.0f32, 0.0f32);
+            self.mix.fill(0.0);
             if !self.priming && self.drains.iter().any(|d| d.frames() == 0) {
                 self.priming = true;
                 stats.underruns.fetch_add(1, Ordering::Relaxed);
             }
             if !self.priming {
                 for d in self.drains.iter_mut() {
-                    l += d.consumer.pop().unwrap_or(0.0);
-                    r += d.consumer.pop().unwrap_or(0.0);
-                    d.popped += 1;
+                    d.pop_into(&mut self.mix);
                 }
             }
-            Stats::note(&stats.out_peak[0], l);
-            Stats::note(&stats.out_peak[1], r);
+            for (slot, &v) in stats.out_peak.iter().zip(&self.mix) {
+                Stats::note(slot, v);
+            }
             for (i, s) in frame.iter_mut().enumerate() {
-                *s = match i {
-                    0 => l,
-                    // With a 1-channel output, Ch2 is discarded.
-                    1 => r,
-                    _ => 0.0,
-                };
+                *s = self.mix.get(i).copied().unwrap_or(0.0);
             }
         }
     }
@@ -968,7 +1057,73 @@ mod tests {
         }
         let _ = frame_ns;
         let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(first_ns), resync: AtomicBool::new(false), block: AtomicUsize::new(0) });
-        Drain { consumer, sync, popped: 0 }
+        Drain { consumer, sync, lanes: 2, popped: 0 }
+    }
+
+    fn lanes_of(values: [f32; 3], frames: usize, first_ns: i64) -> Drain {
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(frames * 3);
+        for _ in 0..frames {
+            for v in values {
+                producer.push(v).unwrap();
+            }
+        }
+        let sync = Arc::new(Sync { anchor_ns: AtomicI64::new(first_ns), resync: AtomicBool::new(false), block: AtomicUsize::new(0) });
+        Drain { consumer, sync, lanes: 3, popped: 0 }
+    }
+
+    fn player_of(drains: Vec<Drain>, out_channels: usize) -> (Player, Arc<Stats>) {
+        let stats = Arc::new(Stats::new(4, 3));
+        let player = Player {
+            out_channels,
+            asked_frames: 64,
+            capacity_frames: 4096,
+            pace: Arc::new(Pace::default()),
+            frame_ns: 1e9 / 48_000.0,
+            drains,
+            stats: stats.clone(),
+            priming: false,
+            gauge: BlockGauge::default(),
+            mix: vec![0.0; 3],
+        };
+        (player, stats)
+    }
+
+    #[test]
+    fn every_output_channel_gets_its_own_mix_and_unfed_ones_stay_silent() {
+        let drains = vec![lanes_of([0.125, 0.0, 0.25], 64, i64::MIN), lanes_of([0.0, 0.5, 0.25], 64, i64::MIN)];
+        let (mut player, stats) = player_of(drains, 4);
+        let mut out = vec![9.0f32; 4 * 8];
+        player.fill(&mut out, None);
+        for frame in out.chunks_exact(4) {
+            assert_eq!(frame, [0.125, 0.5, 0.5, 0.0]);
+        }
+        assert_eq!(stats.out_channels(), 3);
+        assert_eq!(stats.take_out_peak(2), 0.5);
+        assert_eq!(stats.take_out_peak(3), 0.0);
+    }
+
+    #[test]
+    fn latency_without_a_shared_clock_counts_the_buffer_only() {
+        let (mut player, stats) = player_of(vec![lanes_of([0.0; 3], 96, i64::MIN)], 3);
+        player.fill(&mut [0.0f32; 3 * 8], None);
+        let latency = stats.latency().unwrap();
+        assert!(!latency.measured);
+        assert!((latency.total_ms - 2.0).abs() < 0.01);
+        assert_eq!(latency.devices_ms(), 0.0);
+    }
+
+    #[test]
+    fn measured_latency_splits_into_buffer_and_devices() {
+        let (mut player, stats) = player_of(vec![lanes_of([0.0; 3], 96, 0)], 3);
+        player.fill(&mut [0.0f32; 3 * 8], Some(10_000_000));
+        let latency = stats.latency().unwrap();
+        assert!(latency.measured);
+        assert!((latency.total_ms - 10.0).abs() < 0.01);
+        assert!((latency.buffer_ms - 2.0).abs() < 0.01);
+        assert!((latency.devices_ms() - 8.0).abs() < 0.01);
+        let (lo, hi) = stats.take_latency_span().unwrap();
+        assert!((lo - 10.0).abs() < 0.01 && (hi - 10.0).abs() < 0.01);
+        assert_eq!(stats.take_latency_span(), None);
     }
 
     #[test]

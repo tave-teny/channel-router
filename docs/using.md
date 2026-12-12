@@ -8,6 +8,9 @@ needs, see the [setup guide](guide.md).
 - [Switching routing on and off](#switching-routing-on-and-off)
 - [Closing, quitting and leaving it running](#closing-quitting-and-leaving-it-running)
 - [When the instrument and the computer audio are on different devices](#when-the-instrument-and-the-computer-audio-are-on-different-devices)
+- [Several routes at once](#several-routes-at-once)
+- [More than two output channels](#more-than-two-output-channels)
+- [Reading the delay](#reading-the-delay)
 - [Troubleshooting](#troubleshooting)
 
 ## The window
@@ -16,12 +19,14 @@ From top to bottom:
 
 - **The switch and the state.** The switch at the top left turns routing off and on.
   Next to it the app says what it is doing: **Routing** with the delay in
-  milliseconds, **Waiting for the device**, or **Off** with the reason.
+  milliseconds, **Waiting for the device**, or **Off** with the reason. **Block size**
+  sits at the right of the same line where there is a choice.
 - **The path.** Sound comes in on the left, from the inputs of your audio device, and
-  goes out on the right, to the two channels the other app will hear. Each connection
-  is drawn as a wire with an arrow. While routing is off the wires are dimmed.
-- **Settings.** **Open at sign-in** (**Open at login** on macOS), and **Block size**
-  where there is a choice.
+  goes out on the right, to the channels the other app will hear. Each connection is
+  drawn as a wire with an arrow. While routing is off the wires are dimmed.
+- **Add a route**, for a second route; see
+  [Several routes at once](#several-routes-at-once).
+- **Settings.** **Open at sign-in** (**Open at login** on macOS), and **Help**.
 - **Quit Channel Router**, because closing the window does not end the app.
 
 ## Finding the right channels
@@ -109,6 +114,53 @@ The two devices are lined up in time when routing starts. Devices that belong to
 same interface stay lined up. If you combine two separate pieces of hardware, the app
 warns you: their clocks differ, so the timing between them slowly drifts.
 
+## Several routes at once
+
+**Add a route**, below the route, adds another one. Each route has its own switch,
+devices, wires and block size, and they run side by side: for example the interface
+to VB-CABLE for one browser app, and a microphone to a second virtual cable for
+another. Two routes may use the same audio device.
+
+With more than one route, tabs at the top of the window list them, and the window
+shows one route at a time. Each tab has a dot, green while the route runs, amber while
+it waits for a device and grey while it is off, and the route's delay or state; point
+at a tab to see its devices. Click a tab to open the route, and **+** at the end of
+the tabs to add one. The cross at the right of a route's line removes it. Routes keep
+running while another tab is open. If two routes send to the same output, the app
+warns you: the other app hears both mixed together.
+
+## More than two output channels
+
+A route shows as many channels on the right as its output device has, so a
+multi-channel virtual device, such as BlackHole 16ch, can be fed on Ch 3 and on.
+Wire them the same way. Each channel number has its own wire color; past six the
+colors repeat, and the channel names tell them apart.
+
+The channel count is the one the system gives the device. On Windows, set it in the
+device's properties under **Settings → System → Sound** (for example the speaker
+configuration of a multi-channel virtual cable). If you switch to an output with
+fewer channels, the wires to the missing channels are removed. If an output has
+fewer channels than the wires need, the missing channel names turn amber and the app
+says what to do.
+
+Browsers still hear only the first two channels of a device. Channels past Ch 2 are
+for apps that record more.
+
+## Reading the delay
+
+While a route runs, its line shows the delay, for example **32 ms (15 ms here, 17 ms
+in the devices)**:
+
+- **here** is the time sound waits in Channel Router's buffer. **Block size** changes
+  it.
+- **in the devices** is the time the audio device and the output take to hand sound
+  over, in blocks of their own.
+
+Hover over the number for the details: the range over the last five seconds and the
+block sizes. When two devices share no clock to compare, only the time in Channel
+Router can be counted; the line then says **(only the time here)**. In every case the
+app that records adds its own delay on top.
+
 ## Troubleshooting
 
 **"A virtual audio cable is needed"**
@@ -147,8 +199,9 @@ amount, so measurements that compare the instrument with the computer audio are 
 affected. Listen to your instrument through the interface's direct monitoring, not
 through the browser.
 
-The number next to **Routing** is that delay in milliseconds. **Block size**, at the
-bottom right, trades delay against dropouts: a smaller block means less delay. On
+The number next to **Routing** is that delay in milliseconds; see
+[Reading the delay](#reading-the-delay). **Block size**, at the right of the route's
+line, trades delay against dropouts: a smaller block means less delay. On
 Windows the choice appears only when the virtual cable accepts more than one size;
 VB-CABLE accepts 128 to 480 frames.
 
