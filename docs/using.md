@@ -11,6 +11,7 @@ needs, see the [setup guide](guide.md).
 - [Several routes at once](#several-routes-at-once)
 - [More than two output channels](#more-than-two-output-channels)
 - [Reading the delay](#reading-the-delay)
+- [Updates](#updates)
 - [Troubleshooting](#troubleshooting)
 
 ## The window
@@ -26,7 +27,8 @@ From top to bottom:
   drawn as a wire with an arrow. While routing is off the wires are dimmed.
 - **Add a route**, for a second route; see
   [Several routes at once](#several-routes-at-once).
-- **Settings.** **Open at sign-in** (**Open at login** on macOS), and **Help**.
+- **Settings.** **Open at sign-in** (**Open at login** on macOS), **Check for
+  updates**, the version number, and **Help**.
 - **Quit Channel Router**, because closing the window does not end the app.
 
 ## Finding the right channels
@@ -160,6 +162,32 @@ Hover over the number for the details: the range over the last five seconds and 
 block sizes. When two devices share no clock to compare, only the time in Channel
 Router can be counted; the line then says **(only the time here)**. In every case the
 app that records adds its own delay on top.
+
+## Updates
+
+With **Check for updates** ticked, the app asks GitHub once a day whether a newer
+version has been published. It sends nothing about you or your setup; GitHub sees the
+request like any visit to its site. Untick it to stop the checks. Clicking the version
+number next to **Help** checks right away.
+
+When a new version is out, a notice at the top of the window offers it, with a link to
+what's new. **Not now** hides it until a newer version appears or the app starts again.
+Only full releases are offered, never test versions.
+
+**Update now** downloads the new version, checks it against the checksum GitHub
+publishes with the release, and installs it:
+
+- **Windows, installed with the installer or the install script:** the app closes, the
+  installer runs on its own, and the app opens again. If routing was on, it picks up
+  where it was.
+- **macOS, installed with the installer:** the installer opens and asks for your
+  password, as it did the first time. Channel Router closes while it installs; open it
+  again afterwards.
+- **macOS, the app alone (disk image or zip):** the app replaces itself where it is,
+  closes and opens again.
+
+A copy unpacked into some other folder cannot update itself. There the notice offers
+**Download** instead, which opens the release page.
 
 ## Troubleshooting
 

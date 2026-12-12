@@ -58,6 +58,11 @@ is a draft.
    gh release edit v0.2.0 --draft=false
    ```
 
+Publishing a full release is what the apps notice: once a day they ask GitHub for the
+latest release and offer it to anyone on an older version. A pre-release is never
+offered. The apps pick their download by file name and check it against the SHA-256
+that GitHub lists for it, so keep the five file names as they are.
+
 If the test fails, delete the draft and the tag, fix the problem, and tag again. A
 draft was never public, so its version number can be used again. A version number
 that was published is not used again: fix it in the next one.

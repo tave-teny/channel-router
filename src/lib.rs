@@ -8,5 +8,7 @@
 pub mod engine;
 pub mod own_device;
 pub mod service;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod update;
 #[cfg(windows)]
 pub mod wasapi_raw;

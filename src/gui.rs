@@ -211,6 +211,8 @@ struct Settings {
     /// The user turned off the app's own virtual device (macOS).
     #[serde(default)]
     own_device_off: bool,
+    #[serde(default)]
+    update_check_off: bool,
 }
 
 impl Settings {
@@ -1015,6 +1017,271 @@ mod login {
         }
     }
 }
+#[cfg(any(windows, target_os = "macos"))]
+mod updates {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use channel_router::update::{self, Method, Next, Release};
+    use eframe::egui::{self, Stroke};
+
+    use super::theme;
+
+    const FIRST_CHECK: Duration = Duration::from_secs(10);
+    const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+    const SHOW_ANSWER: Duration = Duration::from_secs(8);
+
+    enum Event {
+        Checked { asked: bool, result: Result<Option<Release>, String> },
+        Installed(Result<Next, String>),
+    }
+
+    enum Status {
+        Quiet,
+        Checking,
+        Answered { until: Instant, text: &'static str, detail: Option<String> },
+    }
+
+    enum Offer {
+        None,
+        Found(Release),
+        Downloading(Release, Arc<AtomicU64>),
+        Waiting(Release),
+        Failed(Release, String),
+    }
+
+    pub struct Updates {
+        enabled: Arc<AtomicBool>,
+        sender: Sender<Event>,
+        inbox: Receiver<Event>,
+        ctx: egui::Context,
+        status: Status,
+        offer: Offer,
+        dismissed: Option<String>,
+    }
+
+    fn describe(error: anyhow::Error) -> String {
+        format!("{error:#}")
+    }
+
+    impl Updates {
+        pub fn new(ctx: &egui::Context, enabled: bool) -> Self {
+            let (sender, inbox) = mpsc::channel();
+            let enabled = Arc::new(AtomicBool::new(enabled));
+            let (on, to, wake) = (enabled.clone(), sender.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(FIRST_CHECK);
+                loop {
+                    if on.load(Ordering::Relaxed) {
+                        let result = update::check().map_err(describe);
+                        if to.send(Event::Checked { asked: false, result }).is_err() {
+                            return;
+                        }
+                        wake.request_repaint();
+                    }
+                    std::thread::sleep(CHECK_EVERY);
+                }
+            });
+            Updates { enabled, sender, inbox, ctx: ctx.clone(), status: Status::Quiet, offer: Offer::None, dismissed: None }
+        }
+
+        pub fn set_enabled(&mut self, on: bool) {
+            self.enabled.store(on, Ordering::Relaxed);
+            if on {
+                self.check(false);
+            }
+        }
+
+        fn check(&mut self, asked: bool) {
+            if asked {
+                self.status = Status::Checking;
+            }
+            let (to, wake) = (self.sender.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let result = update::check().map_err(describe);
+                let _ = to.send(Event::Checked { asked, result });
+                wake.request_repaint();
+            });
+        }
+
+        fn busy(&self) -> bool {
+            matches!(self.offer, Offer::Downloading(..) | Offer::Waiting(..))
+        }
+
+        fn start(&mut self, release: Release) {
+            let Some(package) = release.package.clone().filter(|_| release.method != Method::Page) else {
+                self.ctx.open_url(egui::OpenUrl::new_tab(&release.page));
+                return;
+            };
+            let received = Arc::new(AtomicU64::new(0));
+            let (to, wake, progress, method) = (self.sender.clone(), self.ctx.clone(), received.clone(), release.method);
+            std::thread::spawn(move || {
+                let result = update::download(&package, &progress).and_then(|file| update::install(method, &file)).map_err(describe);
+                let _ = to.send(Event::Installed(result));
+                wake.request_repaint();
+            });
+            self.offer = Offer::Downloading(release, received);
+        }
+
+        pub fn poll(&mut self) -> bool {
+            let mut quit = false;
+            while let Ok(event) = self.inbox.try_recv() {
+                match event {
+                    Event::Checked { asked, result } => {
+                        if asked {
+                            self.status = match &result {
+                                Ok(Some(_)) => Status::Quiet,
+                                Ok(None) => Status::Answered { until: Instant::now() + SHOW_ANSWER, text: "Up to date", detail: None },
+                                Err(e) => Status::Answered {
+                                    until: Instant::now() + SHOW_ANSWER,
+                                    text: "Could not check",
+                                    detail: Some(e.clone()),
+                                },
+                            };
+                            if let Status::Answered { until, .. } = &self.status {
+                                self.ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+                            }
+                        }
+                        if let Ok(Some(release)) = result {
+                            let declined = self.dismissed.as_deref() == Some(release.version.as_str());
+                            if !self.busy() && (asked || !declined) {
+                                self.offer = Offer::Found(release);
+                            }
+                        }
+                    }
+                    Event::Installed(result) => {
+                        let release = match std::mem::replace(&mut self.offer, Offer::None) {
+                            Offer::Downloading(release, _) => release,
+                            other => {
+                                self.offer = other;
+                                continue;
+                            }
+                        };
+                        match result {
+                            Ok(Next::Quit) => quit = true,
+                            Ok(Next::Wait) => self.offer = Offer::Waiting(release),
+                            Err(e) => self.offer = Offer::Failed(release, e),
+                        }
+                    }
+                }
+            }
+            if matches!(self.offer, Offer::Downloading(..)) {
+                self.ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            quit
+        }
+
+        pub fn notice(&mut self, ui: &mut egui::Ui) -> bool {
+            if matches!(self.offer, Offer::None) {
+                return false;
+            }
+            let quiet = |text: &str| egui::RichText::new(text).size(12.5).color(theme::MUTED);
+            let mut start = None;
+            let mut dismiss = false;
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0, theme::BLUE))
+                .corner_radius(8)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match &self.offer {
+                        Offer::None => {}
+                        Offer::Found(release) => {
+                            ui.label(egui::RichText::new(format!("Channel Router {} is available", release.version)).strong());
+                            ui.horizontal(|ui| {
+                                let (action, note) = match release.method {
+                                    Method::Installer if cfg!(windows) => {
+                                        ("Update now", "The app closes, updates and opens again. Routing picks up where it was.")
+                                    }
+                                    Method::Installer => ("Update now", "Opens the installer, which asks for your password."),
+                                    Method::Bundle => ("Update now", "The app closes, updates and opens again. Routing picks up where it was."),
+                                    Method::Page => ("Download", "Opens the download page."),
+                                };
+                                if ui.button(action).clicked() {
+                                    start = Some(release.clone());
+                                }
+                                ui.hyperlink_to("What's new", &release.page);
+                                ui.label(quiet(note));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    dismiss = ui.button(quiet("Not now")).clicked();
+                                });
+                            });
+                        }
+                        Offer::Downloading(release, received) => {
+                            ui.label(egui::RichText::new(format!("Downloading Channel Router {}", release.version)).strong());
+                            let size = release.package.as_ref().map_or(1, |p| p.size.max(1));
+                            let done = received.load(Ordering::Relaxed) as f32 / size as f32;
+                            ui.add(egui::ProgressBar::new(done.clamp(0.0, 1.0)).show_percentage());
+                        }
+                        Offer::Waiting(release) => {
+                            ui.label(egui::RichText::new(format!("Finish installing Channel Router {} in the installer", release.version)).strong());
+                            ui.horizontal(|ui| {
+                                ui.label(quiet("Channel Router closes while it installs. Open it again afterwards."));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    dismiss = ui.button(quiet("Hide")).clicked();
+                                });
+                            });
+                        }
+                        Offer::Failed(release, error) => {
+                            ui.label(egui::RichText::new(format!("Channel Router {} could not be installed", release.version)).strong());
+                            ui.label(quiet(&format!("The update stopped: {error}.")));
+                            ui.horizontal(|ui| {
+                                if ui.button("Try again").clicked() {
+                                    start = Some(release.clone());
+                                }
+                                ui.hyperlink_to("Download it yourself", &release.page);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    dismiss = ui.button(quiet("Not now")).clicked();
+                                });
+                            });
+                        }
+                    }
+                });
+            if dismiss {
+                if let Offer::Found(r) | Offer::Waiting(r) | Offer::Failed(r, _) = &self.offer {
+                    self.dismissed = Some(r.version.clone());
+                }
+                self.offer = Offer::None;
+            }
+            if let Some(release) = start {
+                self.start(release);
+            }
+            true
+        }
+
+        pub fn version(&mut self, ui: &mut egui::Ui) {
+            let quiet = |text: &str| egui::RichText::new(text).size(12.5).color(theme::MUTED);
+            let checking = matches!(self.status, Status::Checking);
+            let link = ui
+                .add_enabled(!checking && !self.busy(), egui::Link::new(quiet(&format!("v{}", update::current_version()))))
+                .on_hover_text("Check for updates now");
+            if link.clicked() {
+                self.check(true);
+            }
+            match &self.status {
+                Status::Quiet => {}
+                Status::Checking => {
+                    ui.label(quiet("Checking…"));
+                    ui.spinner();
+                }
+                Status::Answered { until, text, detail } => {
+                    if Instant::now() >= *until {
+                        self.status = Status::Quiet;
+                    } else {
+                        let answer = ui.label(quiet(text));
+                        if let Some(detail) = detail {
+                            answer.on_hover_text(detail);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The answer of a block size lookup: which output it was for and what it accepts.
 struct BlockRange {
     output: String,
@@ -1872,6 +2139,9 @@ struct App {
     routes: Vec<Route>,
     current: usize,
     own_device_off: bool,
+    update_check_off: bool,
+    #[cfg(any(windows, target_os = "macos"))]
+    updates: updates::Updates,
     saved: Settings,
     devices: Devices,
     /// Raised when the user chooses Quit in the notification-area menu.
@@ -1911,6 +2181,9 @@ impl App {
             routes: settings.routes().into_iter().map(|r| Route::new(r, ctx)).collect(),
             current: 0,
             own_device_off: settings.own_device_off,
+            update_check_off: settings.update_check_off,
+            #[cfg(any(windows, target_os = "macos"))]
+            updates: updates::Updates::new(ctx, !settings.update_check_off),
             saved: settings,
             devices: Devices::default(),
             fitted_height: 0.0,
@@ -1948,6 +2221,7 @@ impl App {
             first: self.routes[0].settings.clone(),
             more_routes: self.routes[1..].iter().map(|r| r.settings.clone()).collect(),
             own_device_off: self.own_device_off,
+            update_check_off: self.update_check_off,
         }
     }
 
@@ -2136,9 +2410,23 @@ impl App {
                     own_device_wanted = Some(on);
                 }
             }
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                let mut on = !self.update_check_off;
+                if ui
+                    .checkbox(&mut on, quiet("Check for updates"))
+                    .on_hover_text("Look once a day on GitHub for a new version")
+                    .changed()
+                {
+                    self.update_check_off = !on;
+                    self.updates.set_enabled(on);
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // No button to look for devices again: the app does that by itself.
                 ui.hyperlink_to("Help", HELP_URL);
+                #[cfg(any(windows, target_os = "macos"))]
+                self.updates.version(ui);
             });
         });
 
@@ -2191,6 +2479,11 @@ impl eframe::App for App {
             self.hide_frames -= 1;
             tray::set_window_visible(false);
             ctx.request_repaint();
+        }
+
+        #[cfg(any(windows, target_os = "macos"))]
+        if self.updates.poll() {
+            self.quit.store(true, Ordering::Relaxed);
         }
 
         // Delete removes the wire of the selected input.
@@ -2254,6 +2547,10 @@ impl eframe::App for App {
             let scroll = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 if !self.devices.has_virtual_cable() {
                     self.setup_notice(ui);
+                    ui.add_space(8.0);
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                if self.updates.notice(ui) {
                     ui.add_space(8.0);
                 }
                 let count = self.routes.len();
@@ -2554,7 +2851,7 @@ mod tests {
         let mut first = RouteSettings { input: "iRig HD X".into(), output: "CABLE Input".into(), routing_on: true, ..Default::default() };
         first.set_wires(vec![vec![2], vec![0, 1], vec![2]]);
         let second = RouteSettings { input: "Mic".into(), output: "BlackHole 16ch".into(), ..Default::default() };
-        let settings = Settings { first, more_routes: vec![second], own_device_off: false };
+        let settings = Settings { first, more_routes: vec![second], ..Default::default() };
         let json = serde_json::to_string(&settings).unwrap();
         let earlier: Earlier = serde_json::from_str(&json).unwrap();
         assert_eq!((earlier.input.as_str(), earlier.sources, earlier.start_on_launch), ("iRig HD X", [vec![2], vec![0, 1]], true));
